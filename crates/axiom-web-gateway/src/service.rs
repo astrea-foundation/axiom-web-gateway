@@ -13,11 +13,13 @@ use axiom_gateway_protocol::{
 use axiom_web_gateway_core::{
     inference::{
         ImageDimensions, ImageGenerationProgress, ImageGenerationRequest, ImageGenerationStage,
-        InferenceRequest, MAX_GENERATED_IMAGE_BYTES, ProviderEvent,
+        InferenceRequest, MAX_GENERATED_IMAGE_BYTES, MAX_GENERATED_VIDEO_BYTES, ProviderEvent,
+        VideoGenerationRequest,
     },
     openai_compat::{ChatCompletionRequest, CompatMode},
     secure_client::{
         ApiCredential, GeneratedImage, SecureClient, SecureClientConfig, SecurityState,
+        SharedDirectConfig,
     },
 };
 use axum::{
@@ -43,6 +45,7 @@ pub struct State {
     pub identity: Arc<Identity>,
     pub authorization_key: ed25519_dalek::SigningKey,
     pub chutes_images: Option<chutes_image::Client>,
+    pub shared_direct_config: Option<Arc<SharedDirectConfig>>,
     pub http: reqwest::Client,
     pub collector: RwLock<Arc<Collector>>,
     pub sessions: Mutex<BTreeMap<String, Arc<Session>>>,
@@ -120,6 +123,19 @@ enum Operation {
         aspect_ratio: Option<String>,
         #[serde(default)]
         image_queue: bool,
+        #[serde(default)]
+        overflow_only: bool,
+    },
+    VideoCapabilities,
+    Video {
+        model: String,
+        prompt: String,
+        #[serde(default)]
+        references: Vec<crate::uploads::ImageReference>,
+        #[serde(default)]
+        opening_reference_index: Option<u32>,
+        #[serde(default)]
+        video_queue: bool,
     },
     Infer {
         request: Box<ChatCompletionRequest>,
@@ -145,17 +161,18 @@ enum Operation {
 
 impl Operation {
     fn timeout(&self) -> Duration {
-        if matches!(
-            self,
-            Self::Image {
-                image_queue: true,
-                ..
+        match self {
+            Self::Video {
+                video_queue: true, ..
+            } => Duration::from_secs(2100),
+            Self::Video { .. }
+            | Self::Image {
+                image_queue: true, ..
+            } => {
+                // The queue, generation grant and verified media delivery each need time.
+                Duration::from_secs(840)
             }
-        ) {
-            // The queue, generation grant and verified image delivery each need time.
-            Duration::from_secs(840)
-        } else {
-            Duration::from_secs(600)
+            _ => Duration::from_secs(600),
         }
     }
 }
@@ -476,10 +493,16 @@ async fn session(
             &envelope.payload,
             now(),
         )?;
+        let mut client_config = SecureClientConfig::new(&state.config.backend_origin)?;
+        client_config.shared_direct_config = state.shared_direct_config.clone();
         let client = Arc::new(SecureClient::new(
-            SecureClientConfig::new(&state.config.backend_origin)?,
+            client_config,
             ApiCredential::new(token),
         )?);
+        let caps = client
+            .direct_capabilities(state.shutdown.child_token())
+            .await
+            .unwrap_or_else(|_| client.current_direct_capabilities());
         let id = hex::encode(rand::random::<[u8; 32]>());
         let candidate = Arc::new(Session {
                 id: id.clone(),
@@ -497,7 +520,10 @@ async fn session(
         let mut uploads = state.uploads.lock().await;
         admit_session(&mut sessions, &mut uploads, candidate, state.config.max_sessions, now())?;
         Ok::<_, anyhow::Error>(json!({"protocol":PROTOCOL,"session_id":id,"expires_at":expires_at,
-            "image_queue":1,"stream_recovery":1,"session_lifecycle":{"version":1,"heartbeat_interval_seconds":HEARTBEAT_SECONDS,"idle_timeout_seconds":IDLE_SECONDS}}))
+            "image_queue":1,"image_overflow":u8::from(state.chutes_images.is_some()),
+            "image_generation":u8::from(caps.image_generation || state.chutes_images.is_some()),
+            "video_generation":u8::from(caps.video_generation),
+            "stream_recovery":1,"session_lifecycle":{"version":1,"heartbeat_interval_seconds":HEARTBEAT_SECONDS,"idle_timeout_seconds":IDLE_SECONDS}}))
     }
     .await;
     let payload = match result {
@@ -621,7 +647,9 @@ async fn rpc(
     };
     let stream_replay = buffer.clone();
     let producer_replay = buffer.clone();
-    let reply = reply.with_image_limit(matches!(payload.operation, Operation::Image { .. }));
+    let reply = reply
+        .with_image_limit(matches!(payload.operation, Operation::Image { .. }))
+        .with_video_limit(matches!(payload.operation, Operation::Video { .. }));
     let nonce = reply.nonce_hex.clone();
     let (sender, receiver) = mpsc::channel(16);
     let cancellation = state.shutdown.child_token();
@@ -891,7 +919,12 @@ async fn execute(
         Operation::Models => {
             let models = session.client.models(cancellation.clone()).await?;
             output.send("models", serde_json::to_value(models)?).await?;
-            Ok(json!({}))
+            let caps = session.client.current_direct_capabilities();
+            Ok(json!({
+                "image_generation": caps.image_generation || state.chutes_images.is_some(),
+                "video_generation": caps.video_generation,
+                "video_price_microusd": caps.video_price_microusd,
+            }))
         }
         Operation::ImageCapabilities => {
             let runtime = session
@@ -901,6 +934,76 @@ async fn execute(
                 .context(RequestPhase::UpstreamAttestation)?;
             Ok(json!({"capabilities":runtime}))
         }
+        Operation::VideoCapabilities => {
+            let runtime = session
+                .client
+                .video_capabilities(cancellation.clone())
+                .await
+                .context(RequestPhase::UpstreamAttestation)?;
+            Ok(json!({"capabilities":runtime}))
+        }
+        Operation::Video {
+            model,
+            prompt,
+            references,
+            opening_reference_index,
+            video_queue,
+        } => {
+            ensure!(
+                !prompt.trim().is_empty()
+                    && prompt.len() <= 8192
+                    && !references.is_empty()
+                    && references.len() <= 2,
+                "invalid video request"
+            );
+            if let Some(index) = opening_reference_index {
+                ensure!(
+                    (index as usize) < references.len(),
+                    "opening reference index out of range"
+                );
+            }
+            let _permit = admit_execution(
+                state,
+                session,
+                &payload.request_id,
+                owner,
+                cancellation,
+                output,
+            )
+            .await?;
+            let references = state
+                .uploads
+                .lock()
+                .await
+                .image_references(
+                    &session.account,
+                    &session.id,
+                    &payload.request_id,
+                    &model,
+                    &references,
+                    now(),
+                )
+                .context(RequestPhase::UploadBinding)?;
+            let sources = references
+                .images
+                .iter()
+                .map(|(id, image)| (id.as_str(), image))
+                .collect::<Vec<_>>();
+            video_operation(
+                session,
+                VideoGenerationRequest {
+                    chat_model_id: &model,
+                    prompt: &prompt,
+                    references: &sources,
+                    opening_reference_index,
+                    seed: None,
+                    allow_long_queue: video_queue,
+                },
+                cancellation,
+                output,
+            )
+            .await
+        }
         Operation::Image {
             model,
             prompt,
@@ -908,6 +1011,7 @@ async fn execute(
             dimensions,
             aspect_ratio,
             image_queue,
+            overflow_only,
         } => {
             ensure!(
                 !prompt.trim().is_empty() && prompt.len() <= 8192,
@@ -916,6 +1020,10 @@ async fn execute(
             ensure!(
                 dimensions.is_none() || aspect_ratio.is_none(),
                 "choose dimensions or aspect ratio"
+            );
+            ensure!(
+                !overflow_only || (image_queue && dimensions.is_some() && references.is_empty()),
+                "overflow-only images require the queue, explicit dimensions and no references"
             );
             let _permit = admit_execution(
                 state,
@@ -966,6 +1074,7 @@ async fn execute(
                     dimensions,
                     allow_long_queue: image_queue,
                 },
+                overflow_only,
                 cancellation,
                 output,
             )
@@ -1097,6 +1206,7 @@ async fn image_operation(
     session: &Session,
     request_id: &str,
     request: ImageGenerationRequest<'_>,
+    overflow_only: bool,
     cancellation: &CancellationToken,
     output: &mut Output,
 ) -> Result<Value> {
@@ -1113,18 +1223,21 @@ async fn image_operation(
         ))
         .await?
         {
-            return Ok(image);
+            return Ok(Some(image));
         }
         ensure!(!cancellation.is_cancelled(), "image request cancelled");
-        Ok::<_, anyhow::Error>(
+        if overflow_only {
+            return Ok(None);
+        }
+        Ok::<_, anyhow::Error>(Some(
             session
                 .client
                 .image_request_with_progress(request, sender, cancellation.clone())
                 .await?,
-        )
+        ))
     };
     tokio::pin!(future);
-    let mut image = loop {
+    let image = loop {
         tokio::select! {
             () = cancellation.cancelled() => {
                 if allow_long_queue {
@@ -1136,6 +1249,9 @@ async fn image_operation(
             result = &mut future => break result.context(RequestPhase::UpstreamExchange)?,
             Some(progress) = receiver.recv() => output.send("image_progress", serde_json::to_value(progress)?).await?,
         }
+    };
+    let Some(mut image) = image else {
+        return Ok(json!({"overflow_admitted":false}));
     };
     ensure!(
         image.evidence.state == SecurityState::Verified
@@ -1165,6 +1281,60 @@ async fn image_operation(
         .context("invalid image metadata")?
         .remove("data");
     Ok(json!({"upstream_response_verified":true,"image":metadata,"image_data_length":length}))
+}
+
+async fn video_operation(
+    session: &Session,
+    request: VideoGenerationRequest<'_>,
+    cancellation: &CancellationToken,
+    output: &mut Output,
+) -> Result<Value> {
+    let allow_long_queue = request.allow_long_queue;
+    let (sender, mut receiver) = mpsc::channel(32);
+    let future = session
+        .client
+        .video_request_with_progress(request, sender, cancellation.clone());
+    tokio::pin!(future);
+    let mut video = loop {
+        tokio::select! {
+            () = cancellation.cancelled() => {
+                if allow_long_queue {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), &mut future).await;
+                }
+                anyhow::bail!("video request cancelled");
+            }
+            result = &mut future => break result.context(RequestPhase::UpstreamExchange)?,
+            Some(progress) = receiver.recv() => output.send("video_progress", serde_json::to_value(progress)?).await?,
+        }
+    };
+    ensure!(
+        video.evidence.state == SecurityState::Verified
+            && video.usage.response_verified
+            && video.usage.settled,
+        "video response authentication or settlement missing"
+    );
+    let data = zeroize::Zeroizing::new(std::mem::take(&mut video.data));
+    ensure!(
+        data.len() <= MAX_GENERATED_VIDEO_BYTES.div_ceil(3) * 4,
+        "video response exceeds limit"
+    );
+    let length = data.len();
+    let mut offset = 0;
+    for chunk in data.as_bytes().chunks(256 * 1024) {
+        output
+            .send(
+                "video_chunk",
+                json!({"offset":offset,"data":std::str::from_utf8(chunk)?}),
+            )
+            .await?;
+        offset += chunk.len();
+    }
+    let mut metadata = serde_json::to_value(video)?;
+    metadata
+        .as_object_mut()
+        .context("invalid video metadata")?
+        .remove("data");
+    Ok(json!({"upstream_response_verified":true,"video":metadata,"video_data_length":length}))
 }
 
 async fn try_chutes_image(
@@ -1385,6 +1555,7 @@ mod tests {
             legacy,
             Operation::Image {
                 image_queue: false,
+                overflow_only: false,
                 ..
             }
         ));
@@ -1399,8 +1570,39 @@ mod tests {
             }
         ));
         assert_eq!(queued.timeout(), Duration::from_secs(840));
+        payload["overflow_only"] = json!(true);
+        assert!(matches!(
+            serde_json::from_value::<Operation>(payload.clone()).unwrap(),
+            Operation::Image {
+                image_queue: true,
+                overflow_only: true,
+                ..
+            }
+        ));
         payload["image_queue"] = json!("true");
         assert!(serde_json::from_value::<Operation>(payload).is_err());
+
+        let video_caps: Operation =
+            serde_json::from_value(json!({"op": "video_capabilities"})).unwrap();
+        assert!(matches!(video_caps, Operation::VideoCapabilities));
+        let video: Operation = serde_json::from_value(json!({
+            "op": "video",
+            "model": "near-model",
+            "prompt": "animate <Picture 1>",
+            "references": [],
+            "opening_reference_index": 0,
+            "video_queue": true
+        }))
+        .unwrap();
+        assert!(matches!(
+            video,
+            Operation::Video {
+                video_queue: true,
+                opening_reference_index: Some(0),
+                ..
+            }
+        ));
+        assert_eq!(video.timeout(), Duration::from_secs(2100));
     }
 
     fn fixture_session(id: u8, account: &str, current: u64) -> Arc<Session> {

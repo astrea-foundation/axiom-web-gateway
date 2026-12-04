@@ -60,8 +60,23 @@ session's delegated credential.
 
 Only generated configuration with `--astreaai-staging` enables this provider.
 It requires the existing staging browser, API and gateway origins and permits
-the selected worker's provider DNS name and NVIDIA appraisal endpoint.
+both the current and media worker DNS names (`worker-staging.axiom.stream` and
+`media-staging.axiom.stream` for staging; `worker.axiom.stream` and
+`media.axiom.stream` for production, plus optional repeatable
+`--direct-worker-host`) and the NVIDIA appraisal endpoint.
 Production configuration has no provider activation environment variable.
+
+At runtime, the gateway keeps one process-wide shared direct-worker configuration
+that refreshes publisher-signed `axiom-direct-client-config-v1` documents from
+`GET /api/v1/pool/direct-config` on the configured account API. Updates must pass
+Ed25519 signature verification against the pinned `verifier.publisher_key`,
+monotonic sequence rollback/equivocation checks, and immutability checks (never
+altering `publisher_key`, verifier binary digest, `account.origin`, or
+`account.issuer_key`, and never lowering `minimum_policy_sequence`). Accepted
+updates immediately rotate the gateway's worker origin, policy floor, and
+model/media capabilities (such as retiring a direct chat model while retaining
+image generation and enabling video) without redeploying the gateway image; every
+worker connection still performs full SNP/NVIDIA attestation via `axiom-direct-verify`.
 
 Both Git and the container context exclude `.env`, `.env.*`, private PEM files
 and key files. Keep credentials outside the checkout and build context; an
@@ -125,22 +140,27 @@ pilot. It can consider Qwen Image 2512 for text-only image requests when the
 account controller reports backpressure. Requests need queue negotiation and
 explicit dimensions on the existing 32-pixel grid, within 2048 pixels per
 side and the normal 1536² area budget. The account controller authorizes and
-settles these jobs at the configured AstreaAI image price. Existing Desktop
-builds connect to AstreaAI directly.
+settles these jobs at the configured AstreaAI image price. The Desktop staging
+preview uses the same measured gateway for overflow and direct AstreaAI
+admission for its primary path.
 
-The pilot is opt-in. Set this block in the measured gateway configuration
-to enable it for accounts allowlisted by the controller.
+The pilot is opt-in. Create the `CHUTES_API_KEY` project secret in Tinfoil and
+generate the measured config with `--chutes-image-overflow` and the matching
+AstreaAI environment. The generator declares the secret by name and adds
+Chutes egress. Tinfoil injects the credential at runtime, and the gateway reads
+it with this configuration.
 
 ```json
 {
   "chutes_images": {
-    "api_key_file": "/run/secrets/chutes-api-key"
+    "api_key_env": "CHUTES_API_KEY"
   }
 }
 ```
 
-Install the credential as a runtime secret. The companion Platform pool
-configuration enables `chutes_image_overflow` for explicit pilot accounts.
+For deployments that mount secrets as files, set `api_key_file` to the absolute
+mount path. The companion Platform pool configuration enables
+`chutes_image_overflow` for explicit pilot accounts.
 The measured gateway and controller revisions must agree on the signed
 reservation's `chute_id` field.
 Allow egress to `api.chutes.ai`, `api.trustedservices.intel.com`,

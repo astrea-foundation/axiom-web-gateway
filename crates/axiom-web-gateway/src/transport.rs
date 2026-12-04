@@ -5,7 +5,7 @@ use aes_gcm::{
     aead::{Aead as _, KeyInit as _},
 };
 use anyhow::{Result, ensure};
-use axiom_web_gateway_core::inference::MAX_GENERATED_IMAGE_BYTES;
+use axiom_web_gateway_core::inference::{MAX_GENERATED_IMAGE_BYTES, MAX_GENERATED_VIDEO_BYTES};
 #[cfg(test)]
 use hpke::kem::Kem as _;
 use hpke::{
@@ -19,6 +19,8 @@ type Kem = X25519HkdfSha256;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 // Image chunks contain base64, plus bounded framing, progress and metadata.
 const MAX_IMAGE_RESPONSE_BYTES: usize = MAX_GENERATED_IMAGE_BYTES.div_ceil(3) * 4 + 1024 * 1024;
+// Video chunks contain base64 MP4 bytes, plus bounded framing, progress and metadata.
+const MAX_VIDEO_RESPONSE_BYTES: usize = MAX_GENERATED_VIDEO_BYTES.div_ceil(3) * 4 + 1024 * 1024;
 
 pub struct Identity {
     private: <Kem as hpke::kem::Kem>::PrivateKey,
@@ -116,6 +118,14 @@ impl Reply {
     pub fn with_image_limit(mut self, image: bool) -> Self {
         if image {
             self.maximum_bytes = MAX_IMAGE_RESPONSE_BYTES;
+        }
+        self
+    }
+
+    /// Selected only for an authorized video RPC, after request authentication.
+    pub fn with_video_limit(mut self, video: bool) -> Self {
+        if video {
+            self.maximum_bytes = MAX_VIDEO_RESPONSE_BYTES;
         }
         self
     }
