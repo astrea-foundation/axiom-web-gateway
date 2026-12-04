@@ -76,11 +76,34 @@ test('context rejection reaches the caller only after terminal transcript bindin
 });
 
 test('generation or unknown frames withhold replay permission even if terminal claims pre-generation', async () => {
-  for (const kind of ['text_delta', 'reasoning_delta', 'refusal_delta', 'tool_call_delta', 'image_progress', 'accounting', 'future_frame']) {
+  for (const kind of ['text_delta', 'reasoning_delta', 'refusal_delta', 'tool_call_delta', 'image_progress', 'video_progress', 'accounting', 'future_frame']) {
     const prefix = line(0, kind, { text: 'provisional', arguments: '{}' });
     await assert.rejects(readFrames(stream(failure(prefix)), id, () => {}), error =>
       error instanceof GatewayRequestError && error.code === rejection.code && !error.preGeneration);
   }
+});
+
+test('models rpc returns explicit media capabilities from authenticated terminal', async () => {
+  const key = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+  const publicKey = await crypto.subtle.exportKey('jwk', key.publicKey);
+  const now = Math.floor(Date.now() / 1000);
+  const prefix = line(0, 'models', []);
+  const body = prefix + line(1, 'terminal', {
+    success: true,
+    transcript_sha256: createHash('sha256').update(prefix).digest('hex'),
+    result: { image_generation: true, video_generation: true, video_price_microusd: 200_000 },
+  });
+  const client = Object.assign(Object.create(GatewayClient.prototype), {
+    options: { gatewayOrigin: 'https://gateway.invalid' },
+    proof: { policy_expires_at: now + 1000, evidence_expires_at: now + 600, encryption_key: 'a'.repeat(64) },
+    expires: now + 900, session: 'fixture', key: key.privateKey, publicKey,
+    lifecycle: { enter: () => () => {}, acknowledge: () => {} },
+    transport: { request: async () => new Response(body, { headers: { 'ehbp-response-nonce': 'a'.repeat(64) } }) },
+  }) as GatewayClient;
+  const terminal = await client.rpc({ op: 'models' }, () => {}, { requestId: id }) as Record<string, unknown>;
+  assert.equal(terminal.image_generation, true);
+  assert.equal(terminal.video_generation, true);
+  assert.equal(terminal.video_price_microusd, 200_000);
 });
 
 test('accounting contents never grant replay permission after a contradictory context terminal', async () => {

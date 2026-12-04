@@ -85,10 +85,14 @@ async function attest(options: GatewayOptions, signal?: AbortSignal, minimumSequ
 
 const RPC_TIMEOUT_MS = 610_000;
 const IMAGE_QUEUE_TIMEOUT_MS = 850_000;
+const VIDEO_TIMEOUT_MS = 850_000;
+const VIDEO_QUEUE_TIMEOUT_MS = 2_110_000;
 const MIN_IMAGE_QUEUE_SESSION_SECONDS = 830;
 
 export class GatewayClient {
   readonly proof: VerifiedGateway;
+  readonly imageGeneration: boolean;
+  readonly videoGeneration: boolean;
   private readonly proofRefresh: ProofRefresh;
   private readonly lifecycle: SessionLifecycle;
   private constructor(
@@ -99,8 +103,12 @@ export class GatewayClient {
     lifecycleSupported: boolean,
     private readonly resumable = false,
     private readonly longImageQueue = false,
+    imageGeneration = false,
+    videoGeneration = false,
   ) {
     this.proof = proof;
+    this.imageGeneration = imageGeneration;
+    this.videoGeneration = videoGeneration;
     this.proofRefresh = new ProofRefresh(proof, (minimum, signal) => attest(options, signal, minimum));
     this.lifecycle = new SessionLifecycle(lifecycleSupported, () => this.expires > now() && this.proof.policy_expires_at > now(),
       op => this.requestRpc({ op }, () => {}, { signal: AbortSignal.timeout(15_000) }));
@@ -166,7 +174,8 @@ export class GatewayClient {
       const lifecycle = value.data.session_lifecycle;
       if (lifecycle !== undefined && (lifecycle.version !== 1 || lifecycle.heartbeat_interval_seconds !== 60 || lifecycle.idle_timeout_seconds !== 180)) throw new GatewaySessionError('session_rejected');
       return new GatewayClient(options, proof, transport, keys.privateKey, publicKey, value.data.session_id, expires,
-        lifecycle !== undefined, value.data.stream_recovery === 1, value.data.image_queue === 1);
+        lifecycle !== undefined, value.data.stream_recovery === 1, value.data.image_queue === 1,
+        value.data.image_generation === 1, value.data.video_generation === 1);
     } catch (error) {
       if (error instanceof GatewaySessionError) throw error;
       throw new GatewaySessionError('session_rejected', { cause: error });
@@ -204,6 +213,7 @@ export class GatewayClient {
   }
   async rpc(operation: { op: 'models' } | { op: 'infer'; request: Record<string, unknown>; uploads?: Array<{ upload_id: string; message_index: number }> } | { op: 'cancel'; target_request_id: string }
     | { op: 'image_capabilities' } | { op: 'image'; model: string; prompt: string; references?: Array<{id:string;upload_id:string}>; dimensions?:{width:number;height:number}; aspect_ratio?:string }
+    | { op: 'video_capabilities' } | { op: 'video'; model: string; prompt: string; references: Array<{id:string;upload_id:string}>; opening_reference_index?: number; video_queue?: boolean }
     | { op: 'upload_begin'; upload: { target_request_id: string; model: string; kind: 'image' | 'file'; name: string; mime_type: string; length: number; sha256: string } }
     | { op: 'upload_chunk'; upload_id: string; offset: number; data: string; final_chunk: boolean } | { op: 'upload_abort'; target_request_id: string },
     onProvisional: (frame: Frame) => void = () => {}, options: { signal?: AbortSignal; requestId?: string; onRecovery?: (attempt: number) => void } = {}): Promise<unknown> {
@@ -211,7 +221,9 @@ export class GatewayClient {
     try {
       const requestId = options.requestId ?? random(16);
       const imageQueue = operation.op === 'image' && this.canWaitForImage();
-      const timeout = imageQueue ? IMAGE_QUEUE_TIMEOUT_MS : RPC_TIMEOUT_MS;
+      const timeout = operation.op === 'video'
+        ? (operation.video_queue ? VIDEO_QUEUE_TIMEOUT_MS : VIDEO_TIMEOUT_MS)
+        : (imageQueue ? IMAGE_QUEUE_TIMEOUT_MS : RPC_TIMEOUT_MS);
       const signal = AbortSignal.any([AbortSignal.timeout(timeout), ...(options.signal ? [options.signal] : [])]);
       let seen = -1;
       const acceptedDigest = sha256.create();
@@ -265,7 +277,9 @@ export class GatewayClient {
     const payload = JSON.stringify({ request_id: requestId, ...operation, ...(options.imageQueue ? { image_queue: true } : {}) });
     if (encoder.encode(payload).length > 3 * 1024 * 1024) throw new Error('Gateway request exceeds limit');
     const proof = await GatewayClient.authorize(this.key, this.publicKey, this.session, this.options.gatewayOrigin + '/v1/rpc', this.proof.encryption_key, payload);
-    const timeout = options.imageQueue ? IMAGE_QUEUE_TIMEOUT_MS : RPC_TIMEOUT_MS;
+    const timeout = operation.op === 'video'
+      ? (operation.video_queue ? VIDEO_QUEUE_TIMEOUT_MS : VIDEO_TIMEOUT_MS)
+      : (options.imageQueue ? IMAGE_QUEUE_TIMEOUT_MS : RPC_TIMEOUT_MS);
     const signal = AbortSignal.any([AbortSignal.timeout(timeout), ...(options.signal ? [options.signal] : [])]);
     signal.throwIfAborted();
     try {

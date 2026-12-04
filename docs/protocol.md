@@ -194,9 +194,14 @@ through `verifierWasm` and their own authenticated grant callback. Website code
 integrity, search-query privacy and original-file capability checks remain
 separate responsibilities.
 
-## Image operations
+## Image and video operations
 
-The encrypted RPC supports `image_capabilities` and `image` alongside chat.
+The encrypted RPC supports `image_capabilities`, `image`, `video_capabilities`, and `video`
+alongside chat. Authenticated `/v1/session` responses advertise explicit `image_generation: 1`
+and `video_generation: 1` flags, and `models` returns live `image_generation`,
+`video_generation`, and `video_price_microusd` in its authenticated terminal result so browser
+clients do not infer media support from the presence of a direct chat model.
+
 Image requests use the same account-scoped gateway session, request journal,
 cancellation and bounded execution capacity. At most five sealed image uploads
 may be bound to a request; account, session, target request, model, source IDs
@@ -204,6 +209,13 @@ and order are checked before any upload is consumed. Upload bytes stay in
 expiring enclave memory. The shared secure client independently verifies the
 worker and authenticates image responses and billing receipts. Omitted dimensions
 use that worker's signed default, currently 2048 by 2048 for AstreaAI.
+
+Video requests (`op: "video"`) require one or two sealed image uploads bound to
+the same account, session, target request and model (with optional
+`opening_reference_index`), stream bounded `video_progress` and `video_chunk`
+frames, and receive a dedicated response budget covering the base64 expansion of
+40 MiB plus 1 MiB of framing and metadata. `video_queue: true` opts into the
+extended video queue deadline.
 
 The authenticated session advertises `image_queue: 1` when the gateway supports
 the long wait. The SDK includes `image_queue: true` on an image RPC only when

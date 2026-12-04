@@ -214,6 +214,9 @@ async fn run() -> Result<()> {
         "axiom-gateway-policy-v2",
     )?;
     let shutdown = CancellationToken::new();
+    let shared_direct_config =
+        axiom_web_gateway_core::secure_client::SecureClientConfig::new(&config.backend_origin)?
+            .build_shared_direct_config()?;
     let state = Arc::new(service::State {
         slots: Arc::new(Semaphore::new(config.max_concurrency)),
         proof_slots: Arc::new(Semaphore::new(2)),
@@ -225,6 +228,7 @@ async fn run() -> Result<()> {
             .as_ref()
             .map(chutes_image::Client::new)
             .transpose()?,
+        shared_direct_config,
         http,
         collector: RwLock::new(collector),
         sessions: Mutex::new(BTreeMap::new()),

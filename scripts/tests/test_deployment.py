@@ -99,8 +99,15 @@ class DeploymentTests(unittest.TestCase):
             config = prepare.prepare(args)
             self.assertIn({"AXIOM_DIRECT_CLIENT_CONFIG_FILE": "/etc/axiom/astreaai-staging.json"},
                           config["containers"][0]["env"])
-            self.assertTrue({"95-133-254-84.nodes.verda.host", "nras.attestation.nvidia.com"}
+            self.assertTrue({"95-133-254-84.nodes.verda.host", "worker-staging.axiom.stream", "media-staging.axiom.stream", "nras.attestation.nvidia.com"}
                             <= set(config["networks"]["verification"]["allow"]))
+            args.direct_worker_host = ["media2.axiom.stream"]
+            config = prepare.prepare(args)
+            self.assertIn("media2.axiom.stream", config["networks"]["verification"]["allow"])
+            args.direct_worker_host = ["*.axiom.stream"]
+            with self.assertRaises(ValueError):
+                prepare.prepare(args)
+            args.direct_worker_host = []
             args.backend_origin = "https://api.axiom.stream"
             with self.assertRaises(ValueError):
                 prepare.prepare(args)
@@ -115,6 +122,8 @@ class DeploymentTests(unittest.TestCase):
             config = prepare.prepare(args)
             self.assertIn({"AXIOM_DIRECT_CLIENT_CONFIG_FILE": "/etc/axiom/astreaai-production.json"},
                           config["containers"][0]["env"])
+            self.assertTrue({"95-133-254-84.nodes.verda.host", "worker.axiom.stream", "media.axiom.stream"}
+                            <= set(config["networks"]["verification"]["allow"]))
             args.browser_origin = ["https://auth-staging.axiom.stream"]
             with self.assertRaises(ValueError):
                 prepare.prepare(args)

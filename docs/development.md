@@ -60,8 +60,23 @@ session's delegated credential.
 
 Only generated configuration with `--astreaai-staging` enables this provider.
 It requires the existing staging browser, API and gateway origins and permits
-the selected worker's provider DNS name and NVIDIA appraisal endpoint.
+both the current and media worker DNS names (`worker-staging.axiom.stream` and
+`media-staging.axiom.stream` for staging; `worker.axiom.stream` and
+`media.axiom.stream` for production, plus optional repeatable
+`--direct-worker-host`) and the NVIDIA appraisal endpoint.
 Production configuration has no provider activation environment variable.
+
+At runtime, the gateway keeps one process-wide shared direct-worker configuration
+that refreshes publisher-signed `axiom-direct-client-config-v1` documents from
+`GET /api/v1/pool/direct-config` on the configured account API. Updates must pass
+Ed25519 signature verification against the pinned `verifier.publisher_key`,
+monotonic sequence rollback/equivocation checks, and immutability checks (never
+altering `publisher_key`, verifier binary digest, `account.origin`, or
+`account.issuer_key`, and never lowering `minimum_policy_sequence`). Accepted
+updates immediately rotate the gateway's worker origin, policy floor, and
+model/media capabilities (such as retiring a direct chat model while retaining
+image generation and enabling video) without redeploying the gateway image; every
+worker connection still performs full SNP/NVIDIA attestation via `axiom-direct-verify`.
 
 Both Git and the container context exclude `.env`, `.env.*`, private PEM files
 and key files. Keep credentials outside the checkout and build context; an

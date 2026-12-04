@@ -60,7 +60,18 @@ def prepare(args):
                 or args.gateway_origin != f"https://axiom-gateway{suffix}.axiomai.containers.tinfoil.dev"
                 or not set(browsers) <= {f"https://chat{suffix}.axiom.stream", f"https://auth{suffix}.axiom.stream"}):
             raise ValueError("AstreaAI requires its selected environment's exact origins")
-        allow = sorted(set(allow) | {"95-133-254-84.nodes.verda.host"})
+        direct_hosts = {
+            "95-133-254-84.nodes.verda.host",
+            f"worker{suffix}.axiom.stream",
+            f"media{suffix}.axiom.stream",
+        }
+        for extra in getattr(args, "direct_worker_host", None) or []:
+            if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+", extra):
+                raise ValueError("canonical lowercase direct worker hostname required")
+            direct_hosts.add(extra)
+        allow = sorted(set(allow) | direct_hosts)
+    elif getattr(args, "direct_worker_host", None):
+        raise ValueError("direct worker hosts require an AstreaAI environment")
     chutes = getattr(args, "chutes_image_overflow", False)
     if chutes:
         if not direct:
@@ -106,6 +117,7 @@ def main():
     direct = parser.add_mutually_exclusive_group()
     direct.add_argument("--astreaai-staging", action="store_true")
     direct.add_argument("--astreaai-production", action="store_true")
+    parser.add_argument("--direct-worker-host", action="append", default=[])
     parser.add_argument("--chutes-image-overflow", action="store_true")
     parser.add_argument("--output", required=True)
     prepare(parser.parse_args())
