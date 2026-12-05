@@ -8,8 +8,10 @@ import { delegationDeadline } from './expiry.js';
 import { ProofRefresh } from './proof.js';
 import { GatewayAccountError, GatewaySessionError, GatewayStreamInterruptedError, sessionRejection } from './errors.js';
 import { SessionLifecycle } from './session-lifecycle.js';
+import type { VideoAspectRatio } from './video.js';
 export { GatewayAccountError, GatewaySessionError, GatewayRestartedError, GatewayRequestError, GatewayStreamInterruptedError } from './errors.js';
 export { requestImage, type GatewayImage, type ImageReference, type ImageProgress } from './image.js';
+export { requestVideo, type GatewayVideo, type VideoAspectRatio, type VideoOptions, type VideoProgress, type VideoQueueEstimate } from './video.js';
 export { type Frame } from './frames.js';
 
 const encoder = new TextEncoder();
@@ -88,11 +90,22 @@ const IMAGE_QUEUE_TIMEOUT_MS = 850_000;
 const VIDEO_TIMEOUT_MS = 850_000;
 const VIDEO_QUEUE_TIMEOUT_MS = 2_110_000;
 const MIN_IMAGE_QUEUE_SESSION_SECONDS = 830;
+const MIN_VIDEO_QUEUE_SESSION_SECONDS = 600;
+const VIDEO_RATIOS: ReadonlySet<string> = new Set(['1:1', '16:9', '9:16']);
+
+function parseVideoAspectRatios(value: unknown, enabled: boolean): VideoAspectRatio[] {
+  if (!enabled) return [];
+  if (!Array.isArray(value)) return ['1:1'];
+  const parsed = value.filter((item): item is VideoAspectRatio => typeof item === 'string' && VIDEO_RATIOS.has(item));
+  return parsed.length ? Array.from(new Set(parsed)) : ['1:1'];
+}
 
 export class GatewayClient {
   readonly proof: VerifiedGateway;
   readonly imageGeneration: boolean;
   readonly videoGeneration: boolean;
+  readonly videoAspectRatios: readonly VideoAspectRatio[];
+  readonly videoDurationSeconds?: number;
   private readonly proofRefresh: ProofRefresh;
   private readonly lifecycle: SessionLifecycle;
   private constructor(
@@ -105,10 +118,14 @@ export class GatewayClient {
     private readonly longImageQueue = false,
     imageGeneration = false,
     videoGeneration = false,
+    videoAspectRatios: VideoAspectRatio[] = [],
+    videoDurationSeconds?: number,
   ) {
     this.proof = proof;
     this.imageGeneration = imageGeneration;
     this.videoGeneration = videoGeneration;
+    this.videoAspectRatios = videoAspectRatios;
+    if (videoDurationSeconds !== undefined) this.videoDurationSeconds = videoDurationSeconds;
     this.proofRefresh = new ProofRefresh(proof, (minimum, signal) => attest(options, signal, minimum));
     this.lifecycle = new SessionLifecycle(lifecycleSupported, () => this.expires > now() && this.proof.policy_expires_at > now(),
       op => this.requestRpc({ op }, () => {}, { signal: AbortSignal.timeout(15_000) }));
@@ -120,6 +137,16 @@ export class GatewayClient {
   close(): Promise<void> { return this.lifecycle.close(); }
   async imageSession(signal?: AbortSignal): Promise<GatewayClient> {
     if (this.longImageQueue && !this.canWaitForImage()) {
+      return GatewayClient.connect({
+        ...this.options,
+        minimumPolicySequence: Math.max(this.options.minimumPolicySequence ?? 0, this.proof.policy_sequence),
+      }, signal);
+    }
+    return this;
+  }
+
+  async videoSession(signal?: AbortSignal): Promise<GatewayClient> {
+    if (this.expires <= now() + MIN_VIDEO_QUEUE_SESSION_SECONDS) {
       return GatewayClient.connect({
         ...this.options,
         minimumPolicySequence: Math.max(this.options.minimumPolicySequence ?? 0, this.proof.policy_sequence),
@@ -173,9 +200,13 @@ export class GatewayClient {
       const expires = delegationDeadline(value.data.expires_at, now(), 900);
       const lifecycle = value.data.session_lifecycle;
       if (lifecycle !== undefined && (lifecycle.version !== 1 || lifecycle.heartbeat_interval_seconds !== 60 || lifecycle.idle_timeout_seconds !== 180)) throw new GatewaySessionError('session_rejected');
+      const videoEnabled = value.data.video_generation === 1;
+      const videoDuration = Number.isInteger(value.data.video_duration_seconds) && value.data.video_duration_seconds > 0
+        ? value.data.video_duration_seconds : undefined;
       return new GatewayClient(options, proof, transport, keys.privateKey, publicKey, value.data.session_id, expires,
         lifecycle !== undefined, value.data.stream_recovery === 1, value.data.image_queue === 1,
-        value.data.image_generation === 1, value.data.video_generation === 1);
+        value.data.image_generation === 1, videoEnabled,
+        parseVideoAspectRatios(value.data.video_aspect_ratios, videoEnabled), videoDuration);
     } catch (error) {
       if (error instanceof GatewaySessionError) throw error;
       throw new GatewaySessionError('session_rejected', { cause: error });
@@ -213,7 +244,7 @@ export class GatewayClient {
   }
   async rpc(operation: { op: 'models' } | { op: 'infer'; request: Record<string, unknown>; uploads?: Array<{ upload_id: string; message_index: number }> } | { op: 'cancel'; target_request_id: string }
     | { op: 'image_capabilities' } | { op: 'image'; model: string; prompt: string; references?: Array<{id:string;upload_id:string}>; dimensions?:{width:number;height:number}; aspect_ratio?:string }
-    | { op: 'video_capabilities' } | { op: 'video'; model: string; prompt: string; references: Array<{id:string;upload_id:string}>; opening_reference_index?: number; video_queue?: boolean }
+    | { op: 'video_capabilities' } | { op: 'video'; model: string; prompt: string; references: Array<{id:string;upload_id:string}>; opening_reference_index?: number; aspect_ratio?: VideoAspectRatio; duration_seconds?: number; video_queue?: boolean }
     | { op: 'upload_begin'; upload: { target_request_id: string; model: string; kind: 'image' | 'file'; name: string; mime_type: string; length: number; sha256: string } }
     | { op: 'upload_chunk'; upload_id: string; offset: number; data: string; final_chunk: boolean } | { op: 'upload_abort'; target_request_id: string },
     onProvisional: (frame: Frame) => void = () => {}, options: { signal?: AbortSignal; requestId?: string; onRecovery?: (attempt: number) => void } = {}): Promise<unknown> {
