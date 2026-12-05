@@ -14,7 +14,7 @@ use axiom_web_gateway_core::{
     inference::{
         ImageDimensions, ImageGenerationProgress, ImageGenerationRequest, ImageGenerationStage,
         InferenceRequest, MAX_GENERATED_IMAGE_BYTES, MAX_GENERATED_VIDEO_BYTES, ProviderEvent,
-        VideoGenerationRequest,
+        VideoAspectRatio, VideoGenerationRequest,
     },
     openai_compat::{ChatCompletionRequest, CompatMode},
     secure_client::{
@@ -134,6 +134,10 @@ enum Operation {
         references: Vec<crate::uploads::ImageReference>,
         #[serde(default)]
         opening_reference_index: Option<u32>,
+        #[serde(default)]
+        aspect_ratio: VideoAspectRatio,
+        #[serde(default)]
+        duration_seconds: Option<u32>,
         #[serde(default)]
         video_queue: bool,
     },
@@ -523,6 +527,8 @@ async fn session(
             "image_queue":1,"image_overflow":u8::from(state.chutes_images.is_some()),
             "image_generation":u8::from(caps.image_generation || state.chutes_images.is_some()),
             "video_generation":u8::from(caps.video_generation),
+            "video_aspect_ratios":caps.video_aspect_ratios,
+            "video_duration_seconds":(caps.video_aspect_ratios.len() > 1).then_some(5u32),
             "stream_recovery":1,"session_lifecycle":{"version":1,"heartbeat_interval_seconds":HEARTBEAT_SECONDS,"idle_timeout_seconds":IDLE_SECONDS}}))
     }
     .await;
@@ -923,6 +929,8 @@ async fn execute(
             Ok(json!({
                 "image_generation": caps.image_generation || state.chutes_images.is_some(),
                 "video_generation": caps.video_generation,
+                "video_aspect_ratios": caps.video_aspect_ratios,
+                "video_duration_seconds": (caps.video_aspect_ratios.len() > 1).then_some(5u32),
                 "video_price_microusd": caps.video_price_microusd,
             }))
         }
@@ -947,6 +955,8 @@ async fn execute(
             prompt,
             references,
             opening_reference_index,
+            aspect_ratio,
+            duration_seconds,
             video_queue,
         } => {
             ensure!(
@@ -992,6 +1002,8 @@ async fn execute(
             video_operation(
                 session,
                 VideoGenerationRequest {
+                    aspect_ratio,
+                    duration_seconds,
                     chat_model_id: &model,
                     prompt: &prompt,
                     references: &sources,
@@ -1599,10 +1611,41 @@ mod tests {
             Operation::Video {
                 video_queue: true,
                 opening_reference_index: Some(0),
+                aspect_ratio: VideoAspectRatio::Square,
+                duration_seconds: None,
                 ..
             }
         ));
         assert_eq!(video.timeout(), Duration::from_secs(2100));
+
+        let wide_video: Operation = serde_json::from_value(json!({
+            "op": "video",
+            "model": "near-model",
+            "prompt": "animate <Picture 1>",
+            "references": [],
+            "aspect_ratio": "16:9",
+            "duration_seconds": 5,
+            "video_queue": true
+        }))
+        .unwrap();
+        assert!(matches!(
+            wide_video,
+            Operation::Video {
+                aspect_ratio: VideoAspectRatio::Landscape,
+                duration_seconds: Some(5),
+                ..
+            }
+        ));
+        assert!(
+            serde_json::from_value::<Operation>(json!({
+                "op": "video",
+                "model": "near-model",
+                "prompt": "animate <Picture 1>",
+                "references": [],
+                "aspect_ratio": "4:3"
+            }))
+            .is_err()
+        );
     }
 
     fn fixture_session(id: u8, account: &str, current: u64) -> Arc<Session> {

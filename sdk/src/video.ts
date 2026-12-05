@@ -1,0 +1,164 @@
+import { sha256 } from '@noble/hashes/sha2.js';
+import type { GatewayClient } from './index.js';
+import type { ImageReference } from './image.js';
+
+export type VideoAspectRatio = '1:1' | '16:9' | '9:16';
+export interface VideoQueueEstimate { position: number; estimatedWaitSeconds?: number }
+export interface VideoProgress { stage: 'queued' | 'generating' | 'finishing'; percent: number; queue?: VideoQueueEstimate }
+export interface GatewayVideo {
+  request_id: string; data: string; mime_type: 'video/mp4';
+  width: number; height: number; frames: number; fps: number; seed: number; sha256: string;
+  source_image_ids: string[]; opening_reference_id?: string; chat_model_id?: string;
+  evidence: Record<string, unknown>; usage: Record<string, unknown>;
+}
+export interface VideoOptions {
+  model: string; prompt: string; references: ImageReference[];
+  openingReferenceIndex?: number; aspectRatio?: VideoAspectRatio; durationSeconds?: number;
+  videoQueue?: boolean;
+}
+
+const RATIOS: ReadonlySet<string> = new Set(['1:1', '16:9', '9:16']);
+const STAGES = ['queued', 'generating', 'finishing'] as const;
+const MAX_VIDEO_BYTES = 40 * 1024 * 1024;
+const MAX_DATA = 4 * Math.ceil(MAX_VIDEO_BYTES / 3);
+const hex = (value: Uint8Array) => Array.from(value, b => b.toString(16).padStart(2, '0')).join('');
+
+function validMp4Header(bytes: Uint8Array): boolean {
+  if (bytes.length < 12 || bytes.length > MAX_VIDEO_BYTES) return false;
+  if (bytes[4] !== 0x66 || bytes[5] !== 0x74 || bytes[6] !== 0x79 || bytes[7] !== 0x70) return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const boxSize = view.getUint32(0, false);
+  return boxSize >= 12 && boxSize <= bytes.length;
+}
+
+function validVideoProgress(next: VideoProgress, previous?: VideoProgress): boolean {
+  if (!next || typeof next !== 'object') return false;
+  const stageIndex = STAGES.indexOf(next.stage);
+  if (stageIndex < 0 || !Number.isInteger(next.percent) || next.percent < 0 || next.percent > 99) return false;
+  if (next.stage === 'queued' && next.percent !== 0) return false;
+  if (next.stage === 'finishing' && next.percent !== 99) return false;
+  if (previous && (stageIndex < STAGES.indexOf(previous.stage) || next.percent < previous.percent)) return false;
+  if (next.queue !== undefined) {
+    if (next.stage !== 'queued' || !next.queue || typeof next.queue !== 'object') return false;
+    const { position, estimatedWaitSeconds } = next.queue;
+    if (!Number.isInteger(position) || position <= 0) return false;
+    if (estimatedWaitSeconds !== undefined && (!Number.isInteger(estimatedWaitSeconds) || estimatedWaitSeconds <= 0)) return false;
+  }
+  return true;
+}
+
+/** Uploads and generated MP4 bytes stay in the browser and the attested endpoints.
+ * Videos are returned only after authenticated terminal/EOF and content binding. */
+export async function requestVideo(
+  client: GatewayClient,
+  options: VideoOptions,
+  progress?: (value: VideoProgress) => void,
+  signal?: AbortSignal,
+): Promise<GatewayVideo> {
+  const references = options.references;
+  if (!options.model || !options.prompt.trim() || new TextEncoder().encode(options.prompt).length > 8192
+      || !Array.isArray(references) || references.length < 1 || references.length > 2
+      || new Set(references.map(r => r.id)).size !== references.length
+      || references.some(r => !r.id || r.id.length > 128 || /[\u0000-\u001f\u007f]/.test(r.id))
+      || (options.openingReferenceIndex !== undefined && (!Number.isInteger(options.openingReferenceIndex) || options.openingReferenceIndex < 0 || options.openingReferenceIndex >= references.length))
+      || (options.aspectRatio !== undefined && !RATIOS.has(options.aspectRatio))
+      || (options.durationSeconds !== undefined && (!Number.isInteger(options.durationSeconds) || options.durationSeconds <= 0))) {
+    throw new Error('Provide a prompt and 1 or 2 ordered reference images');
+  }
+  const requestId = crypto.randomUUID().replaceAll('-', '');
+  const videoSession = await client.videoSession(signal);
+  let release: (() => void) | undefined;
+  let started = false;
+  try {
+    release = videoSession.retain();
+    const bindings: Array<{ id: string; upload_id: string }> = [];
+    for (const [i, reference] of references.entries()) {
+      const upload = await videoSession.upload({
+        bytes: reference.bytes, targetRequestId: requestId, model: options.model,
+        kind: 'image', name: reference.name ?? `reference-${i + 1}.png`, mimeType: reference.mimeType,
+      }, signal);
+      bindings.push({ id: reference.id, upload_id: upload });
+    }
+    const chunks: string[] = [];
+    let length = 0;
+    let previous: VideoProgress | undefined;
+    started = true;
+    const value = await videoSession.rpc({
+      op: 'video',
+      model: options.model,
+      prompt: options.prompt,
+      references: bindings,
+      ...(options.openingReferenceIndex !== undefined ? { opening_reference_index: options.openingReferenceIndex } : {}),
+      ...(options.aspectRatio ? { aspect_ratio: options.aspectRatio } : {}),
+      ...(options.durationSeconds !== undefined ? { duration_seconds: options.durationSeconds } : {}),
+      video_queue: options.videoQueue ?? true,
+    }, frame => {
+      if (frame.kind === 'video_chunk') {
+        const chunk = frame.data as { offset?: unknown; data?: unknown };
+        if (chunk.offset !== length || typeof chunk.data !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(chunk.data)
+            || chunk.data.length % 4 || length + chunk.data.length > MAX_DATA) {
+          throw new Error('Invalid generated video chunk');
+        }
+        chunks.push(chunk.data);
+        length += chunk.data.length;
+      } else if (frame.kind === 'video_progress') {
+        const next = frame.data as VideoProgress;
+        if (!validVideoProgress(next, previous)) throw new Error('Invalid video progress');
+        previous = next;
+        progress?.(next);
+      }
+    }, { ...(signal ? { signal } : {}), requestId }) as {
+      upstream_response_verified?: boolean;
+      video?: {
+        requestId: string; mimeType: string; width: number; height: number;
+        frames: number; fps: number; seed: number; sha256: string;
+        sourceImageIds?: string[]; openingReferenceId?: string; chatModelId?: string;
+        evidence: Record<string, unknown>; usage: Record<string, unknown>;
+      };
+      video_data_length?: number;
+    };
+    const wire = value.video;
+    const video = wire ? {
+      request_id: wire.requestId,
+      mime_type: wire.mimeType as 'video/mp4',
+      width: wire.width,
+      height: wire.height,
+      frames: wire.frames,
+      fps: wire.fps,
+      seed: wire.seed,
+      sha256: wire.sha256,
+      source_image_ids: wire.sourceImageIds ?? [],
+      ...(wire.openingReferenceId ? { opening_reference_id: wire.openingReferenceId } : {}),
+      ...(wire.chatModelId ? { chat_model_id: wire.chatModelId } : {}),
+      evidence: wire.evidence,
+      usage: wire.usage,
+    } : undefined;
+    const expectedOpening = options.openingReferenceIndex !== undefined ? references[options.openingReferenceIndex]?.id : undefined;
+    if (value.upstream_response_verified !== true || !video || value.video_data_length !== length || !length
+        || video.mime_type !== 'video/mp4' || !/^[a-f0-9]{64}$/.test(video.sha256)
+        || !/^[a-f0-9]{32}$/.test(video.request_id)
+        || !Number.isInteger(video.width) || !Number.isInteger(video.height) || video.width <= 0 || video.height <= 0
+        || !Number.isInteger(video.frames) || video.frames <= 0 || !Number.isInteger(video.fps) || video.fps <= 0
+        || !Number.isInteger(video.seed) || video.seed < 0
+        || JSON.stringify(video.source_image_ids) !== JSON.stringify(references.map(r => r.id))
+        || (expectedOpening !== undefined && video.opening_reference_id !== expectedOpening)
+        || video.usage?.responseVerified !== true || video.usage?.settled !== true || video.usage?.requestId !== video.request_id) {
+      throw new Error('Generated video binding failed');
+    }
+    const data = chunks.join('');
+    const bytes = Uint8Array.from(atob(data), char => char.charCodeAt(0));
+    try {
+      if (!validMp4Header(bytes) || hex(sha256(bytes)) !== video.sha256) {
+        throw new Error('Generated video content digest or container failed');
+      }
+    } finally { bytes.fill(0); }
+    return { ...video, data };
+  } catch (error) {
+    if (started) await videoSession.rpc({ op: 'cancel', target_request_id: requestId }, () => {}, { signal: AbortSignal.timeout(5000) }).catch(() => {});
+    if (release) await videoSession.rpc({ op: 'upload_abort', target_request_id: requestId }, () => {}, { signal: AbortSignal.timeout(5000) }).catch(() => {});
+    throw error;
+  } finally {
+    release?.();
+    if (videoSession !== client) void videoSession.close().catch(() => {});
+  }
+}

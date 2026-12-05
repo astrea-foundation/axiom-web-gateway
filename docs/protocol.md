@@ -197,9 +197,10 @@ separate responsibilities.
 ## Image and video operations
 
 The encrypted RPC supports `image_capabilities`, `image`, `video_capabilities`, and `video`
-alongside chat. Authenticated `/v1/session` responses advertise explicit `image_generation: 1`
-and `video_generation: 1` flags, and `models` returns live `image_generation`,
-`video_generation`, and `video_price_microusd` in its authenticated terminal result so browser
+alongside chat. Authenticated `/v1/session` responses advertise explicit `image_generation: 1`,
+`video_generation: 1`, `video_aspect_ratios`, and `video_duration_seconds` fields, and `models`
+returns live `image_generation`, `video_generation`, `video_aspect_ratios`,
+`video_duration_seconds`, and `video_price_microusd` in its authenticated terminal result so browser
 clients do not infer media support from the presence of a direct chat model.
 
 Image requests use the same account-scoped gateway session, request journal,
@@ -212,10 +213,12 @@ use that worker's signed default, currently 2048 by 2048 for AstreaAI.
 
 Video requests (`op: "video"`) require one or two sealed image uploads bound to
 the same account, session, target request and model (with optional
-`opening_reference_index`), stream bounded `video_progress` and `video_chunk`
-frames, and receive a dedicated response budget covering the base64 expansion of
-40 MiB plus 1 MiB of framing and metadata. `video_queue: true` opts into the
-extended video queue deadline.
+`opening_reference_index`, `aspect_ratio` in `"1:1" | "16:9" | "9:16"`, and
+`duration_seconds`), stream bounded `video_progress` (including optional `queue`
+position and wait estimate while queued) and `video_chunk` frames, and receive a
+dedicated response budget covering the base64 expansion of 40 MiB plus 1 MiB of
+framing and metadata. `video_queue: true` opts into the extended video queue
+deadline.
 
 The authenticated session advertises `image_queue: 1` when the gateway supports
 the long wait. The SDK includes `image_queue: true` on an image RPC only when
