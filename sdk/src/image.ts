@@ -61,7 +61,7 @@ export async function requestImage(client: GatewayClient, options: Options, prog
     if (value.upstream_response_verified !== true || !image || value.image_data_length !== length || !length ||
         !['image/png','image/jpeg'].includes(image.mime_type) || !/^[a-f0-9]{64}$/.test(image.sha256) ||
         !Number.isInteger(image.width) || !Number.isInteger(image.height) || image.width<=0 || image.height<=0 || image.width*image.height>4194304 ||
-        JSON.stringify(image.source_image_ids ?? []) !== JSON.stringify(references.map(r=>r.id)) || image.usage?.responseVerified !== true || image.usage?.settled !== true || image.usage?.requestId !== image.request_id) throw new Error('Generated image binding failed');
+        JSON.stringify(image.source_image_ids ?? []) !== JSON.stringify(references.map(r=>r.id)) || image.usage?.responseVerified !== true || typeof image.usage?.settled !== 'boolean' || image.usage?.requestId !== image.request_id) throw new Error('Generated image binding failed');
     const data = chunks.join('');
     const bytes = Uint8Array.from(atob(data),char=>char.charCodeAt(0));
     try {

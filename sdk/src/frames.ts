@@ -1,5 +1,6 @@
 import { sha256 } from '@noble/hashes/sha2.js';
-import { GatewaySessionError, GatewayStreamInterruptedError, sessionRejection, requestFailure } from './errors.js';
+import { ProtocolError } from 'ehbp';
+import { GatewayRequestError, GatewaySessionError, GatewayStreamInterruptedError, sessionRejection, requestFailure } from './errors.js';
 
 export const PROTOCOL = 'axiom-gateway-v2';
 const MAX_FRAME = 1024 * 1024;
@@ -28,12 +29,17 @@ export async function readFrames(
   let pending = new Uint8Array(0);
   let total = 0, sequence = 0;
   let terminal: Terminal | FailureTerminal | undefined;
-  let rejected: GatewaySessionError | undefined;
+  let rejected: GatewaySessionError | GatewayRequestError | undefined;
   let generationObserved = false;
   try {
     for (;;) {
       const { done, value } = await reader.read().catch(error => {
-        if (error instanceof TypeError) throw new GatewayStreamInterruptedError({ cause: error });
+        if (
+          error instanceof TypeError ||
+          (error instanceof ProtocolError && error.message === 'truncated encrypted response chunk')
+        ) {
+          throw new GatewayStreamInterruptedError({ cause: error });
+        }
         throw error;
       });
       if (done) break;
@@ -50,7 +56,10 @@ export async function readFrames(
         // RPC admission failures are encrypted to this exact EHBP request.
         // They never contain model output or authorize a successful completion.
         if (sequence === 0 && Object.keys(frame).length === 2 && (frame as unknown as { success?: boolean }).success === false && Object.hasOwn(frame, 'code')) {
-          rejected = sessionRejection((frame as unknown as { code: unknown }).code);
+          const code = (frame as unknown as { code: unknown }).code;
+          rejected = code === 'resume_unavailable'
+            ? new GatewayRequestError('STREAM_INTERRUPTED')
+            : sessionRejection(code);
           start = end + 1;
           continue;
         }

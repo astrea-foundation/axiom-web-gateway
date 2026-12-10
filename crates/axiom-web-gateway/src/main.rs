@@ -234,6 +234,7 @@ async fn run() -> Result<()> {
         sessions: Mutex::new(BTreeMap::new()),
         active: Mutex::new(BTreeMap::new()),
         uploads: Mutex::new(uploads::Uploads::default()),
+        replays: Arc::new(recovery::ReplayPool::default()),
         lease: Mutex::new(None),
         shutdown: shutdown.clone(),
     });

@@ -31,9 +31,15 @@ test('six references are rejected before network work',async()=>{
   const {client,calls}=fixture();await assert.rejects(requestImage(client,{model:'model',prompt:'synthetic',references:Array.from({length:6},(_,i)=>reference(String(i)))}));assert.deepEqual(calls,[]);
 });
 test('wrong chunk offset, digest or source order cannot produce an accepted image',async()=>{
-  for(const {client} of [fixture(()=>{},1),fixture(r=>r.image.sha256='0'.repeat(64)),fixture(r=>r.image.sourceImageIds.reverse()),fixture(r=>r.image.usage.requestId='b'.repeat(32)),fixture(r=>r.image.usage.responseVerified=false),fixture(r=>r.image.usage.settled=false),fixture(r=>delete r.image.usage.settled)]) {
+  for(const {client} of [fixture(()=>{},1),fixture(r=>r.image.sha256='0'.repeat(64)),fixture(r=>r.image.sourceImageIds.reverse()),fixture(r=>r.image.usage.requestId='b'.repeat(32)),fixture(r=>r.image.usage.responseVerified=false),fixture(r=>r.image.usage.settled='yes'),fixture(r=>delete r.image.usage.settled)]) {
     await assert.rejects(requestImage(client,{model:'model',prompt:'synthetic',references:[reference('one'),reference('two')]}));
   }
+});
+test('verified image is delivered even when receipt settlement is still retrying in the background',async()=>{
+  const {client}=fixture(r=>{r.image.usage.settled=false;});
+  const image=await requestImage(client,{model:'model',prompt:'synthetic',references:[reference('one')]});
+  assert.equal(image.sha256,digest);
+  assert.equal(image.usage.settled,false);
 });
 test('the complete 20 MiB output contract survives chunking, while a decoded byte over is rejected',async()=>{
   // Post-verification bytes exercise delivery, not the shared provider's PNG decoder.

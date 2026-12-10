@@ -1,9 +1,25 @@
 export type SessionErrorCode = 'session_capacity' | 'session_rejected' | 'session_expired' | 'session_closed';
 
+export interface GatewayStreamInterruptedOptions extends ErrorOptions {
+  reachedServer?: boolean;
+}
+
 /** Only transport interruption permits reattaching to an existing execution.
  * Authentication, request binding, order and digest failures stay terminal. */
 export class GatewayStreamInterruptedError extends Error {
-  constructor(options?: ErrorOptions) { super('Gateway stream was interrupted', options); this.name = 'GatewayStreamInterruptedError'; }
+  readonly reachedServer: boolean;
+  constructor(options?: GatewayStreamInterruptedOptions) {
+    super('Gateway stream was interrupted', options);
+    this.name = 'GatewayStreamInterruptedError';
+    this.reachedServer = options?.reachedServer ?? true;
+  }
+}
+
+export class GatewayBadRequestError extends Error {
+  constructor(options?: ErrorOptions) {
+    super('Authenticated gateway response required', options);
+    this.name = 'GatewayBadRequestError';
+  }
 }
 
 /** Only bounded operational codes from an authenticated gateway response. */

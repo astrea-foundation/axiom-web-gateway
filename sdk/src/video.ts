@@ -142,7 +142,7 @@ export async function requestVideo(
         || !Number.isInteger(video.seed) || video.seed < 0
         || JSON.stringify(video.source_image_ids) !== JSON.stringify(references.map(r => r.id))
         || (expectedOpening !== undefined && video.opening_reference_id !== expectedOpening)
-        || video.usage?.responseVerified !== true || video.usage?.settled !== true || video.usage?.requestId !== video.request_id) {
+        || video.usage?.responseVerified !== true || typeof video.usage?.settled !== 'boolean' || video.usage?.requestId !== video.request_id) {
       throw new Error('Generated video binding failed');
     }
     const data = chunks.join('');

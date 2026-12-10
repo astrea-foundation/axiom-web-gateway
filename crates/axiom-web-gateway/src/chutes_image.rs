@@ -284,6 +284,71 @@ impl Client {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverflowAccountError {
+    pub code: axiom_web_gateway_core::secure_client::SecureErrorCode,
+    pub retry_at: Option<i64>,
+}
+
+impl std::fmt::Display for OverflowAccountError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code.as_str())
+    }
+}
+
+impl std::error::Error for OverflowAccountError {}
+
+pub async fn bounded_account(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    use axiom_web_gateway_core::secure_client::SecureErrorCode;
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(OverflowAccountError {
+            code: SecureErrorCode::Authentication,
+            retry_at: None,
+        }
+        .into());
+    }
+    if status == reqwest::StatusCode::PAYMENT_REQUIRED {
+        return Err(OverflowAccountError {
+            code: SecureErrorCode::InsufficientCredit,
+            retry_at: None,
+        }
+        .into());
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(OverflowAccountError {
+            code: SecureErrorCode::RateLimited,
+            retry_at: None,
+        }
+        .into());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            chunk.len() <= limit - bytes.len(),
+            "upstream response exceeds limit"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && body["detail"]["code"] == "trial_capacity"
+        {
+            let retry_at = body["detail"]["retry_at_unix_seconds"]
+                .as_i64()
+                .filter(|at| (1..=253_402_300_799).contains(at));
+            return Err(OverflowAccountError {
+                code: SecureErrorCode::TrialCapacity,
+                retry_at,
+            }
+            .into());
+        }
+        anyhow::bail!("upstream request rejected");
+    }
+    ensure!(status.is_success(), "upstream request rejected");
+    Ok(bytes)
+}
+
 pub async fn bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
     ensure!(response.status().is_success(), "upstream request rejected");
     let mut bytes = Vec::new();
@@ -412,5 +477,75 @@ mod tests {
         request.references = &[];
         request.allow_long_queue = false;
         assert_eq!(eligible_size(&request), None);
+    }
+
+    #[tokio::test]
+    async fn bounded_account_maps_401_402_429_and_trial_capacity_while_chutes_api_bounded_stays_opaque() {
+        use axum::{Router, http::StatusCode, routing::get};
+        use axiom_web_gateway_core::secure_client::SecureErrorCode;
+
+        let app = Router::new()
+            .route("/401", get(|| async { StatusCode::UNAUTHORIZED }))
+            .route("/402", get(|| async { StatusCode::PAYMENT_REQUIRED }))
+            .route("/429", get(|| async { StatusCode::TOO_MANY_REQUESTS }))
+            .route(
+                "/503-trial",
+                get(|| async {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(serde_json::json!({
+                            "detail": {"code": "trial_capacity", "retry_at_unix_seconds": 1_800_000_123}
+                        })),
+                    )
+                }),
+            )
+            .route("/503-other", get(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+            .route("/ok", get(|| async { "ok" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let err = bounded_account(http.get(format!("http://{addr}/401")).send().await.unwrap(), 4096)
+            .await
+            .unwrap_err();
+        assert_eq!(err.downcast_ref::<OverflowAccountError>().unwrap().code, SecureErrorCode::Authentication);
+
+        let err = bounded_account(http.get(format!("http://{addr}/402")).send().await.unwrap(), 4096)
+            .await
+            .unwrap_err();
+        assert_eq!(err.downcast_ref::<OverflowAccountError>().unwrap().code, SecureErrorCode::InsufficientCredit);
+
+        let err = bounded_account(http.get(format!("http://{addr}/429")).send().await.unwrap(), 4096)
+            .await
+            .unwrap_err();
+        assert_eq!(err.downcast_ref::<OverflowAccountError>().unwrap().code, SecureErrorCode::RateLimited);
+
+        let err = bounded_account(http.get(format!("http://{addr}/503-trial")).send().await.unwrap(), 4096)
+            .await
+            .unwrap_err();
+        let trial = err.downcast_ref::<OverflowAccountError>().unwrap();
+        assert_eq!(trial.code, SecureErrorCode::TrialCapacity);
+        assert_eq!(trial.retry_at, Some(1_800_000_123));
+
+        let err = bounded_account(http.get(format!("http://{addr}/503-other")).send().await.unwrap(), 4096)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<OverflowAccountError>().is_none());
+
+        assert_eq!(
+            bounded_account(http.get(format!("http://{addr}/ok")).send().await.unwrap(), 4096)
+                .await
+                .unwrap(),
+            b"ok"
+        );
+
+        // Upstream Chutes API 402 must NEVER map to customer InsufficientCredit.
+        let err = bounded(http.get(format!("http://{addr}/402")).send().await.unwrap(), 4096)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<OverflowAccountError>().is_none());
+
+        server.abort();
     }
 }

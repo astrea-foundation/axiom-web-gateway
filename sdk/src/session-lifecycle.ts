@@ -23,6 +23,13 @@ export class SessionLifecycle {
   private idleValid(): boolean { return !this.supported || this.operations > 0 || Date.now() < this.lastActivity + SESSION_IDLE_MS; }
   get available(): boolean { return !this.closing && !this.closed && !this.failed && this.valid() && this.idleValid(); }
   acknowledge(startedAt: number): void { this.lastActivity = Math.max(this.lastActivity, startedAt); }
+  invalidate(): void {
+    this.failed = true;
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+  }
 
   start(): void { if (this.supported && this.available && this.timer === undefined) this.schedule(0); }
 
