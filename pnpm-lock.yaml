@@ -10,9 +10,15 @@ importers:
 
   sdk:
     dependencies:
+      '@noble/curves':
+        specifier: 2.0.1
+        version: 2.0.1
       '@noble/hashes':
         specifier: 2.0.1
         version: 2.0.1
+      '@tinfoilsh/verifier':
+        specifier: 2.1.0
+        version: 2.1.0
       ehbp:
         specifier: 0.3.1
         version: 0.3.1
@@ -188,8 +194,24 @@ packages:
     cpu: [x64]
     os: [win32]
 
+  '@freedomofpress/crypto-browser@0.3.0':
+    resolution: {integrity: sha512-Mkx0syUO1mBZE8Xrq35NpGgjrUooKWJ98Lq3b1V6Km8GE61DEgBc6H8ffzxji6SwSav0hYbQALK8+brXFBjYwQ==}
+    engines: {node: '>=20.19'}
+
+  '@freedomofpress/sigstore-browser@0.3.1':
+    resolution: {integrity: sha512-ziCCsB3f8B+s2+thRfeVdnntb7LV+Kel9oti+4SJxAPJ0dwkOUUf75ILl089Gby+T3hR4qTrnS10mlIn9H4E6A==}
+    engines: {node: '>=22'}
+
+  '@freedomofpress/tuf-browser@0.3.0':
+    resolution: {integrity: sha512-t4Ck3sOkFLfnqqxO2BNmsOcMkMqjaYDilcn0mPJvPQY/NSRe9YV3UcUHGfP6kuRVlXHIJkUTa43A0kwduCGd2Q==}
+    engines: {node: '>=20.19'}
+
   '@noble/ciphers@2.4.0':
     resolution: {integrity: sha512-AnjFn0Jv92laAkvMrghlFZq4qQCIN/4DxFV/eooqtC2YTjB7kBeLMS2T9KJX4Dn+ZVXLOwK0lSgqDtx9gvxtiw==}
+    engines: {node: '>= 20.19.0'}
+
+  '@noble/curves@2.0.1':
+    resolution: {integrity: sha512-vs1Az2OOTBiP4q0pwjW5aF0xp9n4MxVrmkFBxc6EKZc6ddYx5gaZiAsZoq0uRRXWbi3AT/sBqn05eRPtn1JCPw==}
     engines: {node: '>= 20.19.0'}
 
   '@noble/curves@2.4.0':
@@ -212,6 +234,10 @@ packages:
     resolution: {integrity: sha512-PYjl0Oi1vGMvJIRY0zbHC7FsUw+WZLSFhCgL5emcqVePmyC1sREWrPb3r3lUDRnT+AcgLV2JRitunuwQmh0IBA==}
     peerDependencies:
       hpke: ^1.0.0
+
+  '@tinfoilsh/verifier@2.1.0':
+    resolution: {integrity: sha512-AkTFUMQxom5F+Vl+PSeFKneWAgYDY2TVxGx8JnFyjVm5hHyyeWCwE/6DG2TlyFq/AaP1yUV96EnKwc3lgxbSdA==}
+    engines: {node: ^22.23.4 || ^24.22.1 || >=26.12.1}
 
   '@types/node@24.10.1':
     resolution: {integrity: sha512-GNWcUTRBgIRJD5zj+Tq0fKOJ5XZajIiBroOF0yvj2bSU1WvNdYS/dn9UxwsujGW4JX06dnHyjV2y9rRaybH0iQ==}
@@ -335,7 +361,24 @@ snapshots:
   '@esbuild/win32-x64@0.25.12':
     optional: true
 
+  '@freedomofpress/crypto-browser@0.3.0':
+    dependencies:
+      '@noble/curves': 2.4.0
+
+  '@freedomofpress/sigstore-browser@0.3.1':
+    dependencies:
+      '@freedomofpress/crypto-browser': 0.3.0
+      '@freedomofpress/tuf-browser': 0.3.0
+
+  '@freedomofpress/tuf-browser@0.3.0':
+    dependencies:
+      '@freedomofpress/crypto-browser': 0.3.0
+
   '@noble/ciphers@2.4.0': {}
+
+  '@noble/curves@2.0.1':
+    dependencies:
+      '@noble/hashes': 2.0.1
 
   '@noble/curves@2.4.0':
     dependencies:
@@ -358,6 +401,12 @@ snapshots:
       '@noble/hashes': 2.4.0
       '@noble/post-quantum': 0.7.1
       hpke: 1.1.7
+
+  '@tinfoilsh/verifier@2.1.0':
+    dependencies:
+      '@freedomofpress/crypto-browser': 0.3.0
+      '@freedomofpress/sigstore-browser': 0.3.1
+      '@freedomofpress/tuf-browser': 0.3.0
 
   '@types/node@24.10.1':
     dependencies:

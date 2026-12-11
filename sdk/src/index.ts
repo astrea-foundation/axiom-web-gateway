@@ -59,7 +59,7 @@ export interface GatewayOptions {
   rememberPolicySequence?: (sequence: number) => void | Promise<void>;
   /** Allows extension cookie/session integration without putting credentials in proofs. */
   grant: (publicKey: JsonWebKey, signal?: AbortSignal) => Promise<string>;
-  /** Optional packaged WASM bytes for extensions that prohibit fetched executable code. */
+  /** @deprecated No longer used now that verification runs in pure TypeScript via `@tinfoilsh/verifier`. */
   verifierWasm?: BufferSource;
 }
 

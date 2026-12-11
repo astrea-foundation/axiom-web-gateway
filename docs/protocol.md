@@ -188,9 +188,9 @@ try {
 await gateway.close();
 ```
 
-Serve the SDK, module worker, matching Go runtime and WASM as one reviewed bundle.
-No attester-supplied executable is loaded. Extensions can provide packaged bytes
-through `verifierWasm` and their own authenticated grant callback. Website code
+Serve the SDK and its module worker (which bundles the pinned offline
+`@tinfoilsh/verifier` package) as one reviewed bundle. No attester-supplied
+executable or Go WASM binary is loaded. Website code
 integrity, search-query privacy and original-file capability checks remain
 separate responsibilities.
 
