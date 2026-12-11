@@ -25,9 +25,9 @@ axiom-gateway-protocol = { path = "crates/axiom-gateway-protocol" }
 axiom-web-gateway-core = { path = "crates/axiom-web-gateway-core" }
 # One reviewed revision for the entire shared inference stack. Cargo discovers
 # these workspace crates inside the repository; no Git submodule is required.
-axiom-inference = { git = "https://github.com/astrea-foundation/axiom-desktop.git", rev = "090ace515ffcfc968740bdc5cae0b20e849bab9c" }
-axiom-openai-compat = { git = "https://github.com/astrea-foundation/axiom-desktop.git", rev = "090ace515ffcfc968740bdc5cae0b20e849bab9c" }
-axiom-secure-client = { git = "https://github.com/astrea-foundation/axiom-desktop.git", rev = "090ace515ffcfc968740bdc5cae0b20e849bab9c", default-features = false }
+axiom-inference = { git = "https://github.com/astrea-foundation/axiom-desktop.git", rev = "2301f1e9e9d5b49ed48fcedbf5b8849f76c54fc7" }
+axiom-openai-compat = { git = "https://github.com/astrea-foundation/axiom-desktop.git", rev = "2301f1e9e9d5b49ed48fcedbf5b8849f76c54fc7" }
+axiom-secure-client = { git = "https://github.com/astrea-foundation/axiom-desktop.git", rev = "2301f1e9e9d5b49ed48fcedbf5b8849f76c54fc7", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
