@@ -85,6 +85,7 @@ class DeploymentTests(unittest.TestCase):
                              "nras.attestation.nvidia.com"} <= set(network["allow"]))
             self.assertFalse(any("*" in host for host in network["allow"]))
             self.assertNotIn("95-133-254-84.nodes.verda.host", network["allow"])
+            self.assertNotIn("fghtjrsktqohnoxhcfvd.storage.supabase.co", network["allow"])
             self.assertNotIn("api.chutes.ai", network["allow"])
 
     def test_astreaai_staging_rejects_production_origins(self):
@@ -122,7 +123,7 @@ class DeploymentTests(unittest.TestCase):
             config = prepare.prepare(args)
             self.assertIn({"AXIOM_DIRECT_CLIENT_CONFIG_FILE": "/etc/axiom/astreaai-production.json"},
                           config["containers"][0]["env"])
-            self.assertTrue({"95-133-254-84.nodes.verda.host", "worker.axiom.stream", "media.axiom.stream"}
+            self.assertTrue({"95-133-254-84.nodes.verda.host", "fghtjrsktqohnoxhcfvd.storage.supabase.co", "worker.axiom.stream", "media.axiom.stream"}
                             <= set(config["networks"]["verification"]["allow"]))
             args.browser_origin = ["https://auth-staging.axiom.stream"]
             with self.assertRaises(ValueError):

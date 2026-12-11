@@ -62,6 +62,7 @@ def prepare(args):
             raise ValueError("AstreaAI requires its selected environment's exact origins")
         direct_hosts = {
             "95-133-254-84.nodes.verda.host",
+            "fghtjrsktqohnoxhcfvd.storage.supabase.co",
             f"worker{suffix}.axiom.stream",
             f"media{suffix}.axiom.stream",
         }
