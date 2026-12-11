@@ -37,13 +37,24 @@ impl ReplayPool {
     }
 
     fn try_reserve_bytes(&self, len: usize) -> bool {
-        self.global_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                current
-                    .checked_add(len)
-                    .filter(|&next| next <= self.max_global_bytes)
-            })
-            .is_ok()
+        let mut current = self.global_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current
+                .checked_add(len)
+                .filter(|&next| next <= self.max_global_bytes)
+            else {
+                return false;
+            };
+            match self.global_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     fn release_bytes(&self, len: usize) {
