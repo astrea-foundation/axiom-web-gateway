@@ -480,9 +480,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bounded_account_maps_401_402_429_and_trial_capacity_while_chutes_api_bounded_stays_opaque() {
-        use axum::{Router, http::StatusCode, routing::get};
+    async fn bounded_account_maps_401_402_429_and_trial_capacity_while_chutes_api_bounded_stays_opaque()
+     {
         use axiom_web_gateway_core::secure_client::SecureErrorCode;
+        use axum::{Router, http::StatusCode, routing::get};
 
         let app = Router::new()
             .route("/401", get(|| async { StatusCode::UNAUTHORIZED }))
@@ -506,44 +507,80 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
-        let err = bounded_account(http.get(format!("http://{addr}/401")).send().await.unwrap(), 4096)
-            .await
-            .unwrap_err();
-        assert_eq!(err.downcast_ref::<OverflowAccountError>().unwrap().code, SecureErrorCode::Authentication);
+        let err = bounded_account(
+            http.get(format!("http://{addr}/401")).send().await.unwrap(),
+            4096,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<OverflowAccountError>().unwrap().code,
+            SecureErrorCode::Authentication
+        );
 
-        let err = bounded_account(http.get(format!("http://{addr}/402")).send().await.unwrap(), 4096)
-            .await
-            .unwrap_err();
-        assert_eq!(err.downcast_ref::<OverflowAccountError>().unwrap().code, SecureErrorCode::InsufficientCredit);
+        let err = bounded_account(
+            http.get(format!("http://{addr}/402")).send().await.unwrap(),
+            4096,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<OverflowAccountError>().unwrap().code,
+            SecureErrorCode::InsufficientCredit
+        );
 
-        let err = bounded_account(http.get(format!("http://{addr}/429")).send().await.unwrap(), 4096)
-            .await
-            .unwrap_err();
-        assert_eq!(err.downcast_ref::<OverflowAccountError>().unwrap().code, SecureErrorCode::RateLimited);
+        let err = bounded_account(
+            http.get(format!("http://{addr}/429")).send().await.unwrap(),
+            4096,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<OverflowAccountError>().unwrap().code,
+            SecureErrorCode::RateLimited
+        );
 
-        let err = bounded_account(http.get(format!("http://{addr}/503-trial")).send().await.unwrap(), 4096)
-            .await
-            .unwrap_err();
+        let err = bounded_account(
+            http.get(format!("http://{addr}/503-trial"))
+                .send()
+                .await
+                .unwrap(),
+            4096,
+        )
+        .await
+        .unwrap_err();
         let trial = err.downcast_ref::<OverflowAccountError>().unwrap();
         assert_eq!(trial.code, SecureErrorCode::TrialCapacity);
         assert_eq!(trial.retry_at, Some(1_800_000_123));
 
-        let err = bounded_account(http.get(format!("http://{addr}/503-other")).send().await.unwrap(), 4096)
-            .await
-            .unwrap_err();
+        let err = bounded_account(
+            http.get(format!("http://{addr}/503-other"))
+                .send()
+                .await
+                .unwrap(),
+            4096,
+        )
+        .await
+        .unwrap_err();
         assert!(err.downcast_ref::<OverflowAccountError>().is_none());
 
         assert_eq!(
-            bounded_account(http.get(format!("http://{addr}/ok")).send().await.unwrap(), 4096)
-                .await
-                .unwrap(),
+            bounded_account(
+                http.get(format!("http://{addr}/ok")).send().await.unwrap(),
+                4096
+            )
+            .await
+            .unwrap(),
             b"ok"
         );
 
         // Upstream Chutes API 402 must NEVER map to customer InsufficientCredit.
-        let err = bounded(http.get(format!("http://{addr}/402")).send().await.unwrap(), 4096)
-            .await
-            .unwrap_err();
+        let err = bounded(
+            http.get(format!("http://{addr}/402")).send().await.unwrap(),
+            4096,
+        )
+        .await
+        .unwrap_err();
         assert!(err.downcast_ref::<OverflowAccountError>().is_none());
 
         server.abort();

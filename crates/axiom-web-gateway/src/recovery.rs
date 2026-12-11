@@ -193,7 +193,8 @@ impl Replay {
             } else {
                 60
             };
-            self.expires.fetch_min(crate::now() + grace, Ordering::AcqRel);
+            self.expires
+                .fetch_min(crate::now() + grace, Ordering::AcqRel);
         }
         drop(state);
         self.changed.notify_waiters();
@@ -301,7 +302,10 @@ mod tests {
             .await
             .unwrap();
         assert!(log.frame(0).await.is_err());
-        assert_eq!(log.frames.lock().await.values, Vec::<Zeroizing<Vec<u8>>>::new());
+        assert_eq!(
+            log.frames.lock().await.values,
+            Vec::<Zeroizing<Vec<u8>>>::new()
+        );
     }
 
     #[tokio::test]

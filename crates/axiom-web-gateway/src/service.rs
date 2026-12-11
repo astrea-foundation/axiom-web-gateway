@@ -41,6 +41,7 @@ use zeroize::Zeroizing;
 
 pub struct State {
     pub uploads: Mutex<crate::uploads::Uploads>,
+    pub media_jobs: Mutex<crate::durable::MediaJobRegistry>,
     pub config: Config,
     pub identity: Arc<Identity>,
     pub authorization_key: ed25519_dalek::SigningKey,
@@ -61,14 +62,15 @@ pub struct ActiveRequest {
     cancellation: CancellationToken,
 }
 pub struct Lease {
-    token: Zeroizing<String>,
-    expires_at: u64,
+    pub(crate) token: Zeroizing<String>,
+    pub(crate) expires_at: u64,
 }
 pub struct Session {
     id: String,
     account: String,
     key: BrowserKey,
     client: Arc<SecureClient>,
+    relay_token_hash: String,
     overflow_authority: Option<Zeroizing<String>>,
     expires_at: u64,
     activity: Arc<Activity>,
@@ -126,6 +128,8 @@ enum Operation {
         image_queue: bool,
         #[serde(default)]
         overflow_only: bool,
+        #[serde(default)]
+        delivery: Option<crate::durable::DeliverySpec>,
     },
     VideoCapabilities,
     Video {
@@ -141,6 +145,8 @@ enum Operation {
         duration_seconds: Option<u32>,
         #[serde(default)]
         video_queue: bool,
+        #[serde(default)]
+        delivery: Option<crate::durable::DeliverySpec>,
     },
     Infer {
         request: Box<ChatCompletionRequest>,
@@ -563,17 +569,18 @@ async fn session(
             .unwrap_or_else(|_| client.current_direct_capabilities());
         let id = hex::encode(rand::random::<[u8; 32]>());
         let candidate = Arc::new(Session {
-                id: id.clone(),
-                account,
-                key,
-                client,
+            id: id.clone(),
+            account,
+            key,
+            client,
+            relay_token_hash: hex::encode(Sha256::digest(token.as_bytes())),
             overflow_authority: state.chutes_images.as_ref().map(|_| Zeroizing::new(token.to_owned())),
-                expires_at,
-                activity: Activity::new(now()),
-                replays: Mutex::new(BTreeMap::new()),
-                requests: Mutex::new(BTreeMap::new()),
-                replies: Mutex::new(BTreeMap::new()),
-            });
+            expires_at,
+            activity: Activity::new(now()),
+            replays: Mutex::new(BTreeMap::new()),
+            requests: Mutex::new(BTreeMap::new()),
+            replies: Mutex::new(BTreeMap::new()),
+        });
         let mut sessions = state.sessions.lock().await;
         let mut uploads = state.uploads.lock().await;
         admit_session(&mut sessions, &mut uploads, candidate, state.config.max_sessions, now())?;
@@ -583,6 +590,7 @@ async fn session(
             "video_generation":u8::from(caps.video_generation),
             "video_aspect_ratios":caps.video_aspect_ratios,
             "video_duration_seconds":(caps.video_aspect_ratios.len() > 1).then_some(5u32),
+            "durable_jobs":1,
             "stream_recovery":1,"session_lifecycle":{"version":1,"heartbeat_interval_seconds":HEARTBEAT_SECONDS,"idle_timeout_seconds":IDLE_SECONDS}}))
     }
     .await;
@@ -695,20 +703,44 @@ async fn rpc(
     if let Operation::Resume { target_request_id } = &payload.operation {
         return resume_response(&state, &session, target_request_id, reply, activity).await;
     }
+    if matches!(
+        payload.operation,
+        Operation::Video { .. } | Operation::Image { .. }
+    ) {
+        return media_rpc_response(&state, &session, payload, reply, activity).await;
+    }
+    standard_rpc_response(
+        &state,
+        &session,
+        &sessions_snapshot,
+        payload,
+        reply,
+        activity,
+    )
+    .await
+}
+
+async fn standard_rpc_response(
+    state: &Arc<State>,
+    session: &Arc<Session>,
+    sessions_snapshot: &[Arc<Session>],
+    payload: RpcPayload,
+    reply: Reply,
+    activity: crate::sessions::Use,
+) -> Response {
     let buffer = if matches!(payload.operation, Operation::Infer { .. }) {
-        acquire_replay(&state, &session, &sessions_snapshot, &payload.request_id).await
+        acquire_replay(state, session, sessions_snapshot, &payload.request_id).await
     } else {
         None
     };
     let stream_replay = buffer.clone();
     let producer_replay = buffer.clone();
-    let reply = reply
-        .with_image_limit(matches!(payload.operation, Operation::Image { .. }))
-        .with_video_limit(matches!(payload.operation, Operation::Video { .. }));
     let nonce = reply.nonce_hex.clone();
     let (sender, receiver) = mpsc::channel(16);
     let cancellation = state.shutdown.child_token();
     let stream_cancel = cancellation.clone();
+    let state = Arc::clone(state);
+    let session = Arc::clone(session);
     tokio::spawn(async move {
         let _activity = activity;
         let active_key = (session.account.clone(), payload.request_id.clone());
@@ -823,7 +855,9 @@ async fn acquire_replay(
         }
     }
     let mut replies = session.replies.lock().await;
-    if replies.contains_key(request_id) || (replies.len() >= 4 && !evict_finished_reply(&mut replies)) {
+    if replies.contains_key(request_id)
+        || (replies.len() >= 4 && !evict_finished_reply(&mut replies))
+    {
         return None;
     }
     crate::recovery::Replay::new_in(&state.replays).inspect(|log| {
@@ -839,59 +873,91 @@ async fn resume_response(
     activity: crate::sessions::Use,
 ) -> Response {
     let log = session.replies.lock().await.get(target).cloned();
-    let Some(log) = log.filter(|log| !log.expired()) else {
+    if let Some(log) = log.filter(|log| !log.expired()) {
+        let subscriber = log.attach();
+        let nonce = reply.nonce_hex.clone();
+        let (sender, receiver) = mpsc::channel(16);
+        let cancel = state.shutdown.child_token();
+        let expires = session.expires_at;
+        tokio::spawn(async move {
+            let (_activity, _subscriber) = (activity, subscriber);
+            let mut index = 0;
+            loop {
+                let changed = log.changed.notified();
+                if expires <= now() {
+                    break;
+                }
+                match log.frame(index).await {
+                    Ok((Some(frame), _)) => {
+                        let Ok(bytes) = reply.frame(&frame) else {
+                            break;
+                        };
+                        let sent = tokio::select! {
+                            () = cancel.cancelled() => break,
+                            result = tokio::time::timeout(Duration::from_secs(30), sender.send(Ok::<_, std::io::Error>(Bytes::from(bytes)))) => result,
+                        };
+                        if !matches!(sent, Ok(Ok(()))) {
+                            break;
+                        }
+                        index += 1;
+                    }
+                    Ok((None, true)) => {
+                        log.mark_delivered();
+                        return;
+                    }
+                    Ok((None, false)) => tokio::select! {
+                        () = cancel.cancelled() => break,
+                        () = sender.closed() => break,
+                        () = tokio::time::sleep(Duration::from_secs(30)) => {},
+                        () = changed => {},
+                    },
+                    Err(_) => break,
+                }
+            }
+            let _ = sender
+                .send(Err(std::io::Error::other("response recovery interrupted")))
+                .await;
+        });
+        return encrypted_response(
+            &nonce,
+            Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(receiver)),
+        );
+    }
+
+    let Some(job) = state.media_jobs.lock().await.get(&session.account, target) else {
         return match reply.frame(&json!({"success":false,"code":"resume_unavailable"})) {
             Ok(bytes) => encrypted_response(&reply.nonce_hex, Body::from(bytes)),
             Err(_) => rejected(StatusCode::BAD_REQUEST),
         };
     };
-    let subscriber = log.attach();
+    let reply = reply
+        .with_image_limit(job.kind == "image")
+        .with_video_limit(job.kind == "video");
     let nonce = reply.nonce_hex.clone();
     let (sender, receiver) = mpsc::channel(16);
-    let cancel = state.shutdown.child_token();
-    let expires = session.expires_at;
+    let stream_disconnect = state.shutdown.child_token();
+    let stream_cancel = stream_disconnect.clone();
+    let target_id = job.job_id.clone();
     tokio::spawn(async move {
-        let (_activity, _subscriber) = (activity, subscriber);
-        let mut index = 0;
-        loop {
-            let changed = log.changed.notified();
-            if expires <= now() {
-                break;
-            }
-            match log.frame(index).await {
-                Ok((Some(frame), _)) => {
-                    let Ok(bytes) = reply.frame(&frame) else {
-                        break;
-                    };
-                    let sent = tokio::select! {
-                        () = cancel.cancelled() => break,
-                        result = tokio::time::timeout(Duration::from_secs(30), sender.send(Ok::<_, std::io::Error>(Bytes::from(bytes)))) => result,
-                    };
-                    if !matches!(sent, Ok(Ok(()))) {
-                        break;
-                    }
-                    index += 1;
-                }
-                Ok((None, true)) => {
-                    log.mark_delivered();
-                    return;
-                }
-                Ok((None, false)) => tokio::select! {
-                    () = cancel.cancelled() => break,
-                    () = sender.closed() => break,
-                    () = tokio::time::sleep(Duration::from_secs(30)) => {},
-                    () = changed => {},
-                },
-                Err(_) => break,
-            }
-        }
-        let _ = sender
-            .send(Err(std::io::Error::other("response recovery interrupted")))
-            .await;
+        let _activity = activity;
+        let mut output = Output {
+            replay: None,
+            reply,
+            sender,
+            digest: Sha256::new(),
+            request_id: target_id,
+            sequence: 0,
+        };
+        let _ =
+            crate::durable::stream_media_job(&job, &mut output, &stream_disconnect, false).await;
     });
     encrypted_response(
         &nonce,
-        Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(receiver)),
+        Body::from_stream(CancelStream {
+            inner: tokio_stream::wrappers::ReceiverStream::new(receiver),
+            cancellation: stream_cancel,
+            replay: None,
+        }),
     )
 }
 
@@ -926,16 +992,16 @@ impl Drop for CancelStream {
     }
 }
 
-struct Output {
-    replay: Option<Arc<crate::recovery::Replay>>,
-    reply: Reply,
-    sender: mpsc::Sender<std::result::Result<Bytes, std::io::Error>>,
-    digest: Sha256,
-    request_id: String,
-    sequence: u64,
+pub(crate) struct Output {
+    pub(crate) replay: Option<Arc<crate::recovery::Replay>>,
+    pub(crate) reply: Reply,
+    pub(crate) sender: mpsc::Sender<std::result::Result<Bytes, std::io::Error>>,
+    pub(crate) digest: Sha256,
+    pub(crate) request_id: String,
+    pub(crate) sequence: u64,
 }
 impl Output {
-    async fn send(&mut self, kind: &str, data: Value) -> Result<()> {
+    pub(crate) async fn send(&mut self, kind: &str, data: Value) -> Result<()> {
         let frame = json!({"protocol":PROTOCOL,"request_id":self.request_id,"sequence":self.sequence,"kind":kind,"data":data});
         let mut plaintext = Zeroizing::new(serde_json::to_vec(&frame)?);
         plaintext.push(b'\n');
@@ -960,7 +1026,7 @@ impl Output {
             }
         })
     }
-    async fn terminal(&mut self, success: bool, result: Value) -> Result<()> {
+    pub(crate) async fn terminal(&mut self, success: bool, result: Value) -> Result<()> {
         let digest = hex::encode(self.digest.clone().finalize());
         self.send(
             "terminal",
@@ -973,9 +1039,22 @@ impl Output {
 async fn cancel_owned(state: &State, session: &Session, target_request_id: &str) -> Result<Value> {
     ensure!(target_request_id.len() == 32, "invalid cancellation target");
     let active = state.active.lock().await;
+    let mut cancelled = false;
     if let Some(target) = active.get(&(session.account.clone(), target_request_id.to_owned())) {
         target.cancellation.cancel();
-    } else {
+        cancelled = true;
+    }
+    drop(active);
+    if let Some(job) = state
+        .media_jobs
+        .lock()
+        .await
+        .get(&session.account, target_request_id)
+    {
+        job.cancellation.cancel();
+        cancelled = true;
+    }
+    if !cancelled {
         // Completion can race cancellation. Only this session's admission journal
         // permits success after the active operation has finished.
         ensure!(
@@ -1077,144 +1156,8 @@ async fn execute(
                 .context(RequestPhase::UpstreamAttestation)?;
             Ok(json!({"capabilities":runtime}))
         }
-        Operation::Video {
-            model,
-            prompt,
-            references,
-            opening_reference_index,
-            aspect_ratio,
-            duration_seconds,
-            video_queue,
-        } => {
-            ensure!(
-                !prompt.trim().is_empty()
-                    && prompt.len() <= 8192
-                    && !references.is_empty()
-                    && references.len() <= 2,
-                "invalid video request"
-            );
-            if let Some(index) = opening_reference_index {
-                ensure!(
-                    (index as usize) < references.len(),
-                    "opening reference index out of range"
-                );
-            }
-            let _permit = admit_execution(
-                state,
-                session,
-                &payload.request_id,
-                owner,
-                cancellation,
-                output,
-            )
-            .await?;
-            let references = state
-                .uploads
-                .lock()
-                .await
-                .image_references(
-                    &session.account,
-                    &session.id,
-                    &payload.request_id,
-                    &model,
-                    &references,
-                    now(),
-                )
-                .context(RequestPhase::UploadBinding)?;
-            let sources = references
-                .images
-                .iter()
-                .map(|(id, image)| (id.as_str(), image))
-                .collect::<Vec<_>>();
-            video_operation(
-                session,
-                VideoGenerationRequest {
-                    aspect_ratio,
-                    duration_seconds,
-                    chat_model_id: &model,
-                    prompt: &prompt,
-                    references: &sources,
-                    opening_reference_index,
-                    seed: None,
-                    allow_long_queue: video_queue,
-                },
-                cancellation,
-                output,
-            )
-            .await
-        }
-        Operation::Image {
-            model,
-            prompt,
-            references,
-            dimensions,
-            aspect_ratio,
-            image_queue,
-            overflow_only,
-        } => {
-            ensure!(
-                !prompt.trim().is_empty() && prompt.len() <= 8192,
-                "invalid image prompt"
-            );
-            ensure!(
-                dimensions.is_none() || aspect_ratio.is_none(),
-                "choose dimensions or aspect ratio"
-            );
-            ensure!(
-                !overflow_only
-                    || (image_queue
-                        && (dimensions.is_some() || aspect_ratio.is_some())
-                        && references.is_empty()),
-                "overflow-only images require the queue, explicit dimensions or aspect ratio, and no references"
-            );
-            let _permit = admit_execution(
-                state,
-                session,
-                &payload.request_id,
-                owner,
-                cancellation,
-                output,
-            )
-            .await?;
-            let references = state
-                .uploads
-                .lock()
-                .await
-                .image_references(
-                    &session.account,
-                    &session.id,
-                    &payload.request_id,
-                    &model,
-                    &references,
-                    now(),
-                )
-                .context(RequestPhase::UploadBinding)?;
-            let dimensions = if let Some(aspect) = aspect_ratio {
-                Some(resolve_aspect_ratio(session, &aspect, overflow_only, cancellation).await?)
-            } else {
-                dimensions
-            };
-            let sources = references
-                .images
-                .iter()
-                .map(|(id, image)| (id.as_str(), image))
-                .collect::<Vec<_>>();
-            image_operation(
-                state,
-                session,
-                &payload.request_id,
-                ImageGenerationRequest {
-                    chat_model_id: &model,
-                    prompt: &prompt,
-                    references: &sources,
-                    dimensions,
-                    allow_long_queue: image_queue,
-                },
-                overflow_only,
-                cancellation,
-                output,
-            )
-            .await
+        Operation::Video { .. } | Operation::Image { .. } => {
+            anyhow::bail!("media operations execute via decoupled job runner")
         }
         Operation::Cancel { target_request_id } => {
             cancel_owned(state, session, &target_request_id).await
@@ -1300,7 +1243,772 @@ async fn resolve_aspect_ratio(
         .map_err(anyhow::Error::msg)
 }
 
-fn request_failure(error: Option<&anyhow::Error>, cancelled: bool) -> Value {
+enum PreparedMedia {
+    Video {
+        model: String,
+        prompt: String,
+        references: crate::uploads::ImageReferences,
+        opening_reference_index: Option<u32>,
+        aspect_ratio: VideoAspectRatio,
+        duration_seconds: Option<u32>,
+        video_queue: bool,
+    },
+    Image {
+        model: String,
+        prompt: String,
+        references: crate::uploads::ImageReferences,
+        dimensions: Option<ImageDimensions>,
+        aspect_ratio: Option<String>,
+        image_queue: bool,
+        overflow_only: bool,
+    },
+}
+
+struct AdmittedMedia {
+    permit: OwnedSemaphorePermit,
+    owner: [u8; 16],
+    job: Arc<crate::durable::MediaJob>,
+    delivery: Option<crate::durable::DeliveryConfig>,
+    prepared: PreparedMedia,
+    timeout: Duration,
+}
+
+async fn reserve_media_execution(
+    state: &State,
+    session: &Session,
+    request_id: &str,
+    owner: [u8; 16],
+    kind: &'static str,
+    cancellation: &CancellationToken,
+    timeout: Duration,
+) -> Result<(OwnedSemaphorePermit, Arc<crate::durable::MediaJob>)> {
+    let permit = state
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .context(RequestPhase::Capacity)?;
+    let active_key = (session.account.clone(), request_id.to_owned());
+    let mut active = state.active.lock().await;
+    ensure!(
+        active
+            .keys()
+            .filter(|(account, _)| account == &session.account)
+            .count()
+            < 5
+            && !active.contains_key(&active_key),
+        "account concurrency reached"
+    );
+    let mut requests = session.requests.lock().await;
+    requests.retain(|_, expiry| *expiry > now());
+    ensure!(
+        requests.len() < 4096 && !requests.contains_key(request_id),
+        "request already admitted"
+    );
+    let job = state.media_jobs.lock().await.insert(
+        &session.account,
+        request_id,
+        kind,
+        cancellation.clone(),
+    )?;
+    let expiry = session.expires_at.max(now() + timeout.as_secs());
+    requests.insert(request_id.to_owned(), expiry);
+    active.insert(
+        active_key,
+        ActiveRequest {
+            owner,
+            cancellation: cancellation.clone(),
+        },
+    );
+    Ok((permit, job))
+}
+
+async fn release_active(state: &State, account: &str, request_id: &str, owner: [u8; 16]) {
+    let mut active = state.active.lock().await;
+    let key = (account.to_owned(), request_id.to_owned());
+    if active.get(&key).is_some_and(|entry| entry.owner == owner) {
+        active.remove(&key);
+    }
+}
+
+async fn take_media_uploads(
+    state: &State,
+    session: &Session,
+    request_id: &str,
+    model: &str,
+    references: &[crate::uploads::ImageReference],
+    owner: [u8; 16],
+) -> Result<crate::uploads::ImageReferences> {
+    match state.uploads.lock().await.image_references(
+        &session.account,
+        &session.id,
+        request_id,
+        model,
+        references,
+        now(),
+    ) {
+        Ok(v) => Ok(v),
+        Err(err) => {
+            release_active(state, &session.account, request_id, owner).await;
+            state
+                .media_jobs
+                .lock()
+                .await
+                .remove(&session.account, request_id);
+            Err(err).context(RequestPhase::UploadBinding)
+        }
+    }
+}
+
+async fn prepare_media(
+    state: &State,
+    session: &Session,
+    payload: RpcPayload,
+    owner: [u8; 16],
+) -> Result<AdmittedMedia> {
+    let request_id = payload.request_id;
+    let timeout = payload.operation.timeout();
+    let job_cancellation = state.shutdown.child_token();
+    match payload.operation {
+        Operation::Video {
+            model,
+            prompt,
+            references,
+            opening_reference_index,
+            aspect_ratio,
+            duration_seconds,
+            video_queue,
+            delivery,
+        } => {
+            prepare_video_media(
+                state,
+                session,
+                &request_id,
+                owner,
+                &job_cancellation,
+                timeout,
+                model,
+                prompt,
+                references,
+                opening_reference_index,
+                aspect_ratio,
+                duration_seconds,
+                video_queue,
+                delivery,
+            )
+            .await
+        }
+        Operation::Image {
+            model,
+            prompt,
+            references,
+            dimensions,
+            aspect_ratio,
+            image_queue,
+            overflow_only,
+            delivery,
+        } => {
+            prepare_image_media(
+                state,
+                session,
+                &request_id,
+                owner,
+                &job_cancellation,
+                timeout,
+                model,
+                prompt,
+                references,
+                dimensions,
+                aspect_ratio,
+                image_queue,
+                overflow_only,
+                delivery,
+            )
+            .await
+        }
+        _ => anyhow::bail!("expected media operation"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_video_media(
+    state: &State,
+    session: &Session,
+    request_id: &str,
+    owner: [u8; 16],
+    job_cancellation: &CancellationToken,
+    timeout: Duration,
+    model: String,
+    prompt: String,
+    references: Vec<crate::uploads::ImageReference>,
+    opening_reference_index: Option<u32>,
+    aspect_ratio: VideoAspectRatio,
+    duration_seconds: Option<u32>,
+    video_queue: bool,
+    delivery: Option<crate::durable::DeliverySpec>,
+) -> Result<AdmittedMedia> {
+    let delivery = delivery
+        .map(crate::durable::DeliveryConfig::parse)
+        .transpose()
+        .context(RequestPhase::RequestValidation)?;
+    ensure!(
+        !prompt.trim().is_empty()
+            && prompt.len() <= 8192
+            && !references.is_empty()
+            && references.len() <= 2,
+        "invalid video request"
+    );
+    if let Some(index) = opening_reference_index {
+        ensure!(
+            (index as usize) < references.len(),
+            "opening reference index out of range"
+        );
+    }
+    let (permit, job) = reserve_media_execution(
+        state,
+        session,
+        request_id,
+        owner,
+        "video",
+        job_cancellation,
+        timeout,
+    )
+    .await?;
+    let uploads =
+        take_media_uploads(state, session, request_id, &model, &references, owner).await?;
+    Ok(AdmittedMedia {
+        permit,
+        owner,
+        job,
+        delivery,
+        prepared: PreparedMedia::Video {
+            model,
+            prompt,
+            references: uploads,
+            opening_reference_index,
+            aspect_ratio,
+            duration_seconds,
+            video_queue,
+        },
+        timeout,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_image_media(
+    state: &State,
+    session: &Session,
+    request_id: &str,
+    owner: [u8; 16],
+    job_cancellation: &CancellationToken,
+    timeout: Duration,
+    model: String,
+    prompt: String,
+    references: Vec<crate::uploads::ImageReference>,
+    dimensions: Option<ImageDimensions>,
+    aspect_ratio: Option<String>,
+    image_queue: bool,
+    overflow_only: bool,
+    delivery: Option<crate::durable::DeliverySpec>,
+) -> Result<AdmittedMedia> {
+    let delivery = delivery
+        .map(crate::durable::DeliveryConfig::parse)
+        .transpose()
+        .context(RequestPhase::RequestValidation)?;
+    ensure!(
+        !prompt.trim().is_empty() && prompt.len() <= 8192,
+        "invalid image prompt"
+    );
+    ensure!(
+        dimensions.is_none() || aspect_ratio.is_none(),
+        "choose dimensions or aspect ratio"
+    );
+    ensure!(
+        !overflow_only
+            || (image_queue
+                && (dimensions.is_some() || aspect_ratio.is_some())
+                && references.is_empty()),
+        "overflow-only images require the queue, explicit dimensions or aspect ratio, and no references"
+    );
+    let (permit, job) = reserve_media_execution(
+        state,
+        session,
+        request_id,
+        owner,
+        "image",
+        job_cancellation,
+        timeout,
+    )
+    .await?;
+    let uploads =
+        take_media_uploads(state, session, request_id, &model, &references, owner).await?;
+    Ok(AdmittedMedia {
+        permit,
+        owner,
+        job,
+        delivery,
+        prepared: PreparedMedia::Image {
+            model,
+            prompt,
+            references: uploads,
+            dimensions,
+            aspect_ratio,
+            image_queue,
+            overflow_only,
+        },
+        timeout,
+    })
+}
+
+async fn drive_media_future<T, P, Fut>(
+    state: &Arc<State>,
+    session: &Session,
+    job: &crate::durable::MediaJob,
+    delivery: Option<&crate::durable::DeliveryConfig>,
+    allow_long_queue: bool,
+    mut receiver: mpsc::Receiver<P>,
+    future: Fut,
+) -> Result<T>
+where
+    P: serde::Serialize,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    if let Some(del) = delivery
+        && crate::durable::report_status(
+            state,
+            &job.job_id,
+            &del.job_token,
+            Some(&session.relay_token_hash),
+            None,
+        )
+        .await
+        .unwrap_or(false)
+    {
+        job.cancellation.cancel();
+        anyhow::bail!("media request cancelled");
+    }
+    tokio::pin!(future);
+    let mut last_report = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(5))
+        .unwrap_or_else(std::time::Instant::now);
+    let mut last_stage: Option<String> = None;
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat.tick().await;
+    loop {
+        tokio::select! {
+            () = job.cancellation.cancelled() => {
+                if allow_long_queue {
+                    // Let the client release its controller position on cancellation.
+                    let _ = tokio::time::timeout(Duration::from_secs(5), &mut future).await;
+                }
+                anyhow::bail!("media request cancelled");
+            }
+            result = &mut future => return result.context(RequestPhase::UpstreamExchange),
+            Some(progress) = receiver.recv() => {
+                let value = serde_json::to_value(progress)?;
+                job.set_progress(value.clone());
+                let progress_stage = value["stage"].as_str().map(str::to_owned);
+                if let Some(del) = delivery
+                    && (progress_stage != last_stage || last_report.elapsed() >= Duration::from_secs(2))
+                {
+                    last_stage = progress_stage;
+                    last_report = std::time::Instant::now();
+                    if crate::durable::report_status(
+                        state,
+                        &job.job_id,
+                        &del.job_token,
+                        Some(&session.relay_token_hash),
+                        Some(&value),
+                    )
+                    .await
+                    .unwrap_or(false)
+                    {
+                        job.cancellation.cancel();
+                        anyhow::bail!("media request cancelled");
+                    }
+                }
+            }
+            _ = heartbeat.tick(), if delivery.is_some() => {
+                if let Some(del) = delivery
+                    && crate::durable::report_status(
+                        state,
+                        &job.job_id,
+                        &del.job_token,
+                        Some(&session.relay_token_hash),
+                        None,
+                    )
+                    .await
+                    .unwrap_or(false)
+                {
+                    job.cancellation.cancel();
+                    anyhow::bail!("media request cancelled");
+                }
+            }
+        }
+    }
+}
+
+struct CompletedMedia {
+    chunk_kind: &'static str,
+    result: Value,
+    media_b64: Option<Zeroizing<String>>,
+    mime_type: Option<&'static str>,
+}
+
+async fn execute_prepared_media(
+    state: &Arc<State>,
+    session: &Arc<Session>,
+    job: &crate::durable::MediaJob,
+    delivery: Option<&crate::durable::DeliveryConfig>,
+    prepared: PreparedMedia,
+) -> Result<CompletedMedia> {
+    match prepared {
+        PreparedMedia::Video { .. } => {
+            Box::pin(execute_video_media(state, session, job, delivery, prepared)).await
+        }
+        PreparedMedia::Image { .. } => {
+            Box::pin(execute_image_media(state, session, job, delivery, prepared)).await
+        }
+    }
+}
+
+async fn execute_video_media(
+    state: &Arc<State>,
+    session: &Arc<Session>,
+    job: &crate::durable::MediaJob,
+    delivery: Option<&crate::durable::DeliveryConfig>,
+    prepared: PreparedMedia,
+) -> Result<CompletedMedia> {
+    let PreparedMedia::Video {
+        model,
+        prompt,
+        references,
+        opening_reference_index,
+        aspect_ratio,
+        duration_seconds,
+        video_queue,
+    } = prepared
+    else {
+        anyhow::bail!("expected video media");
+    };
+    let sources = references
+        .images
+        .iter()
+        .map(|(id, image)| (id.as_str(), image))
+        .collect::<Vec<_>>();
+    let request = VideoGenerationRequest {
+        aspect_ratio,
+        duration_seconds,
+        chat_model_id: &model,
+        prompt: &prompt,
+        references: &sources,
+        opening_reference_index,
+        seed: None,
+        allow_long_queue: video_queue,
+    };
+    let (sender, receiver) = mpsc::channel(32);
+    let future =
+        session
+            .client
+            .video_request_with_progress(request, sender, job.cancellation.clone());
+    let mut video = Box::pin(drive_media_future(
+        state,
+        session,
+        job,
+        delivery,
+        video_queue,
+        receiver,
+        async move { future.await.map_err(anyhow::Error::from) },
+    ))
+    .await?;
+    ensure!(
+        video.evidence.state == SecurityState::Verified && video.usage.response_verified,
+        "video response authentication missing"
+    );
+    let data = Zeroizing::new(std::mem::take(&mut video.data));
+    ensure!(
+        data.len() <= MAX_GENERATED_VIDEO_BYTES.div_ceil(3) * 4,
+        "video response exceeds limit"
+    );
+    let length = data.len();
+    let mut metadata = serde_json::to_value(video)?;
+    metadata
+        .as_object_mut()
+        .context("invalid video metadata")?
+        .remove("data");
+    Ok(CompletedMedia {
+        chunk_kind: "video_chunk",
+        result: json!({"upstream_response_verified":true,"video":metadata,"video_data_length":length}),
+        media_b64: Some(data),
+        mime_type: Some("video/mp4"),
+    })
+}
+
+fn finalize_image_media(image: Option<GeneratedImage>) -> Result<CompletedMedia> {
+    let Some(mut image) = image else {
+        return Ok(CompletedMedia {
+            chunk_kind: "image_chunk",
+            result: json!({"overflow_admitted":false}),
+            media_b64: None,
+            mime_type: None,
+        });
+    };
+    ensure!(
+        image.evidence.state == SecurityState::Verified && image.usage.response_verified,
+        "image response authentication missing"
+    );
+    let mime = match image.mime_type.as_str() {
+        "image/png" => "image/png",
+        "image/jpeg" => "image/jpeg",
+        _ => anyhow::bail!("unsupported generated image type"),
+    };
+    let data = Zeroizing::new(std::mem::take(&mut image.data));
+    ensure!(
+        data.len() <= MAX_GENERATED_IMAGE_BYTES.div_ceil(3) * 4,
+        "image response exceeds limit"
+    );
+    let length = data.len();
+    let mut metadata = serde_json::to_value(image)?;
+    metadata
+        .as_object_mut()
+        .context("invalid image metadata")?
+        .remove("data");
+    Ok(CompletedMedia {
+        chunk_kind: "image_chunk",
+        result: json!({"upstream_response_verified":true,"image":metadata,"image_data_length":length}),
+        media_b64: Some(data),
+        mime_type: Some(mime),
+    })
+}
+
+async fn execute_image_media(
+    state: &Arc<State>,
+    session: &Arc<Session>,
+    job: &crate::durable::MediaJob,
+    delivery: Option<&crate::durable::DeliveryConfig>,
+    prepared: PreparedMedia,
+) -> Result<CompletedMedia> {
+    let PreparedMedia::Image {
+        model,
+        prompt,
+        references,
+        dimensions,
+        aspect_ratio,
+        image_queue,
+        overflow_only,
+    } = prepared
+    else {
+        anyhow::bail!("expected image media");
+    };
+    let dimensions = if let Some(aspect) = aspect_ratio {
+        Some(resolve_aspect_ratio(session, &aspect, overflow_only, &job.cancellation).await?)
+    } else {
+        dimensions
+    };
+    let sources = references
+        .images
+        .iter()
+        .map(|(id, image)| (id.as_str(), image))
+        .collect::<Vec<_>>();
+    let request = ImageGenerationRequest {
+        chat_model_id: &model,
+        prompt: &prompt,
+        references: &sources,
+        dimensions,
+        allow_long_queue: image_queue,
+    };
+    let (sender, receiver) = mpsc::channel(16);
+    let future = async {
+        if let Some(image) = Box::pin(try_chutes_image(
+            state,
+            session,
+            &job.job_id,
+            &request,
+            &job.cancellation,
+            &sender,
+        ))
+        .await?
+        {
+            return Ok(Some(image));
+        }
+        ensure!(!job.cancellation.is_cancelled(), "image request cancelled");
+        if overflow_only {
+            return Ok(None);
+        }
+        Ok::<_, anyhow::Error>(Some(
+            session
+                .client
+                .image_request_with_progress(request, sender, job.cancellation.clone())
+                .await?,
+        ))
+    };
+    let image = Box::pin(drive_media_future(
+        state,
+        session,
+        job,
+        delivery,
+        image_queue,
+        receiver,
+        future,
+    ))
+    .await?;
+    finalize_image_media(image)
+}
+
+async fn run_media_job(
+    state: Arc<State>,
+    session: Arc<Session>,
+    activity: crate::sessions::Use,
+    admitted: AdmittedMedia,
+) {
+    let AdmittedMedia {
+        permit,
+        owner,
+        job,
+        delivery,
+        prepared,
+        timeout,
+    } = admitted;
+    let _permit = permit;
+    let _activity = activity;
+    let work = Box::pin(tokio::time::timeout(
+        timeout,
+        execute_prepared_media(&state, &session, &job, delivery.as_ref(), prepared),
+    ))
+    .await;
+    release_active(&state, &session.account, &job.job_id, owner).await;
+    match work {
+        Ok(Ok(completed)) if !job.cancellation.is_cancelled() => {
+            let mut dropbox_uploaded = false;
+            if let (Some(del), Some(media_b64), Some(mime)) = (
+                delivery.as_ref(),
+                completed.media_b64.as_ref(),
+                completed.mime_type,
+            ) && let Ok(raw_bytes) = crate::durable::decode_base64_media(media_b64)
+                && let Ok(sealed) =
+                    crate::durable::seal_durable_artifact(&crate::durable::SealInput {
+                        job_id: &job.job_id,
+                        kind: job.kind,
+                        result: &completed.result,
+                        media_mime_type: mime,
+                        raw_media_bytes: &raw_bytes,
+                        delivery_key: &del.delivery_key,
+                        authorization_key: &state.authorization_key,
+                        created_at: now(),
+                    })
+            {
+                dropbox_uploaded = crate::durable::upload_and_complete(
+                    &state,
+                    &job.job_id,
+                    &del.job_token,
+                    &sealed,
+                )
+                .await
+                .unwrap_or(false);
+            }
+            drop(delivery);
+            job.complete(
+                completed.chunk_kind,
+                completed.result,
+                completed.media_b64,
+                dropbox_uploaded,
+            );
+            state.media_jobs.lock().await.prune();
+        }
+        failure => {
+            let error = match &failure {
+                Ok(Err(error)) => Some(error),
+                _ => None,
+            };
+            let result = request_failure(error, job.cancellation.is_cancelled());
+            job.cancellation.cancel();
+            if let Some(del) = delivery.as_ref() {
+                let _ =
+                    crate::durable::report_failure(&state, &job.job_id, &del.job_token, &result)
+                        .await;
+            }
+            drop(delivery);
+            job.fail(result);
+            state.media_jobs.lock().await.prune();
+        }
+    }
+}
+
+async fn media_rpc_response(
+    state: &Arc<State>,
+    session: &Arc<Session>,
+    payload: RpcPayload,
+    reply: Reply,
+    activity: crate::sessions::Use,
+) -> Response {
+    let kind = if matches!(payload.operation, Operation::Video { .. }) {
+        "video"
+    } else {
+        "image"
+    };
+    let reply = reply
+        .with_image_limit(kind == "image")
+        .with_video_limit(kind == "video");
+    let nonce = reply.nonce_hex.clone();
+    let request_id = payload.request_id.clone();
+    let owner = rand::random::<[u8; 16]>();
+    let admitted = match prepare_media(state, session, payload, owner).await {
+        Ok(v) => v,
+        Err(error) => {
+            let (sender, receiver) = mpsc::channel(2);
+            let mut output = Output {
+                replay: None,
+                reply,
+                sender,
+                digest: Sha256::new(),
+                request_id,
+                sequence: 0,
+            };
+            let _ = output
+                .terminal(false, request_failure(Some(&error), false))
+                .await;
+            return encrypted_response(
+                &nonce,
+                Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(receiver)),
+            );
+        }
+    };
+
+    let job = Arc::clone(&admitted.job);
+    let stream_activity = session.activity.pin();
+    tokio::spawn(run_media_job(
+        Arc::clone(state),
+        Arc::clone(session),
+        activity,
+        admitted,
+    ));
+
+    let (sender, receiver) = mpsc::channel(16);
+    let stream_disconnect = state.shutdown.child_token();
+    let stream_cancel = stream_disconnect.clone();
+    tokio::spawn(async move {
+        let _activity = stream_activity;
+        let mut output = Output {
+            replay: None,
+            reply,
+            sender,
+            digest: Sha256::new(),
+            request_id,
+            sequence: 0,
+        };
+        let _ = crate::durable::stream_media_job(&job, &mut output, &stream_disconnect, true).await;
+    });
+    encrypted_response(
+        &nonce,
+        Body::from_stream(CancelStream {
+            inner: tokio_stream::wrappers::ReceiverStream::new(receiver),
+            cancellation: stream_cancel,
+            replay: None,
+        }),
+    )
+}
+
+pub(crate) fn request_failure(error: Option<&anyhow::Error>, cancelled: bool) -> Value {
     let secure = error
         .and_then(|e| e.downcast_ref::<axiom_web_gateway_core::secure_client::SecureClientError>());
     let limit = error.and_then(|e| e.downcast_ref::<FreeTierLimitRejection>());
@@ -1318,7 +2026,9 @@ fn request_failure(error: Option<&anyhow::Error>, cancelled: bool) -> Value {
     };
     let retry_at = limit
         .and_then(|item| item.retry_at)
-        .or_else(|| secure.and_then(axiom_web_gateway_core::secure_client::SecureClientError::retry_at))
+        .or_else(|| {
+            secure.and_then(axiom_web_gateway_core::secure_client::SecureClientError::retry_at)
+        })
         .or_else(|| overflow.and_then(|e| e.retry_at));
     json!({
         "code": code,
@@ -1375,138 +2085,6 @@ async fn admit_execution(
         .send("accepted", json!({"request_id":request_id}))
         .await?;
     Ok(permit)
-}
-
-async fn image_operation(
-    state: &State,
-    session: &Session,
-    request_id: &str,
-    request: ImageGenerationRequest<'_>,
-    overflow_only: bool,
-    cancellation: &CancellationToken,
-    output: &mut Output,
-) -> Result<Value> {
-    let allow_long_queue = request.allow_long_queue;
-    let (sender, mut receiver) = mpsc::channel(16);
-    let future = async {
-        if let Some(image) = Box::pin(try_chutes_image(
-            state,
-            session,
-            request_id,
-            &request,
-            cancellation,
-            &sender,
-        ))
-        .await?
-        {
-            return Ok(Some(image));
-        }
-        ensure!(!cancellation.is_cancelled(), "image request cancelled");
-        if overflow_only {
-            return Ok(None);
-        }
-        Ok::<_, anyhow::Error>(Some(
-            session
-                .client
-                .image_request_with_progress(request, sender, cancellation.clone())
-                .await?,
-        ))
-    };
-    tokio::pin!(future);
-    let image = loop {
-        tokio::select! {
-            () = cancellation.cancelled() => {
-                if allow_long_queue {
-                    // Let the client release its controller position on cancellation.
-                    let _ = tokio::time::timeout(Duration::from_secs(5), &mut future).await;
-                }
-                anyhow::bail!("image request cancelled");
-            }
-            result = &mut future => break result.context(RequestPhase::UpstreamExchange)?,
-            Some(progress) = receiver.recv() => output.send("image_progress", serde_json::to_value(progress)?).await?,
-        }
-    };
-    let Some(mut image) = image else {
-        return Ok(json!({"overflow_admitted":false}));
-    };
-    ensure!(
-        image.evidence.state == SecurityState::Verified && image.usage.response_verified,
-        "image response authentication missing"
-    );
-    let data = zeroize::Zeroizing::new(std::mem::take(&mut image.data));
-    ensure!(
-        data.len() <= MAX_GENERATED_IMAGE_BYTES.div_ceil(3) * 4,
-        "image response exceeds limit"
-    );
-    let length = data.len();
-    let mut offset = 0;
-    for chunk in data.as_bytes().chunks(256 * 1024) {
-        output
-            .send(
-                "image_chunk",
-                json!({"offset":offset,"data":std::str::from_utf8(chunk)?}),
-            )
-            .await?;
-        offset += chunk.len();
-    }
-    let mut metadata = serde_json::to_value(image)?;
-    metadata
-        .as_object_mut()
-        .context("invalid image metadata")?
-        .remove("data");
-    Ok(json!({"upstream_response_verified":true,"image":metadata,"image_data_length":length}))
-}
-
-async fn video_operation(
-    session: &Session,
-    request: VideoGenerationRequest<'_>,
-    cancellation: &CancellationToken,
-    output: &mut Output,
-) -> Result<Value> {
-    let allow_long_queue = request.allow_long_queue;
-    let (sender, mut receiver) = mpsc::channel(32);
-    let future = session
-        .client
-        .video_request_with_progress(request, sender, cancellation.clone());
-    tokio::pin!(future);
-    let mut video = loop {
-        tokio::select! {
-            () = cancellation.cancelled() => {
-                if allow_long_queue {
-                    let _ = tokio::time::timeout(Duration::from_secs(5), &mut future).await;
-                }
-                anyhow::bail!("video request cancelled");
-            }
-            result = &mut future => break result.context(RequestPhase::UpstreamExchange)?,
-            Some(progress) = receiver.recv() => output.send("video_progress", serde_json::to_value(progress)?).await?,
-        }
-    };
-    ensure!(
-        video.evidence.state == SecurityState::Verified && video.usage.response_verified,
-        "video response authentication missing"
-    );
-    let data = zeroize::Zeroizing::new(std::mem::take(&mut video.data));
-    ensure!(
-        data.len() <= MAX_GENERATED_VIDEO_BYTES.div_ceil(3) * 4,
-        "video response exceeds limit"
-    );
-    let length = data.len();
-    let mut offset = 0;
-    for chunk in data.as_bytes().chunks(256 * 1024) {
-        output
-            .send(
-                "video_chunk",
-                json!({"offset":offset,"data":std::str::from_utf8(chunk)?}),
-            )
-            .await?;
-        offset += chunk.len();
-    }
-    let mut metadata = serde_json::to_value(video)?;
-    metadata
-        .as_object_mut()
-        .context("invalid video metadata")?
-        .remove("data");
-    Ok(json!({"upstream_response_verified":true,"video":metadata,"video_data_length":length}))
 }
 
 async fn try_chutes_image(
@@ -1824,6 +2402,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn durable_media_delivery_contract_parses_strictly() {
+        let durable_video: Operation = serde_json::from_value(json!({
+            "op": "video",
+            "model": "near-model",
+            "prompt": "animate <Picture 1>",
+            "references": [],
+            "delivery": {
+                "job_token": "axj_0123456789abcdef0123456789abcdef0123456789a",
+                "delivery_key_b64": "ERERERERERERERERERERERERERERERERERERERERERE"
+            }
+        }))
+        .unwrap();
+        let Operation::Video { delivery, .. } = durable_video else {
+            panic!("expected video operation");
+        };
+        assert!(crate::durable::DeliveryConfig::parse(delivery.unwrap()).is_ok());
+        assert!(
+            serde_json::from_value::<Operation>(json!({
+                "op": "image",
+                "model": "near-model",
+                "prompt": "sky",
+                "delivery": {
+                    "job_token": "axj_0123456789abcdef0123456789abcdef0123456789a",
+                    "delivery_key_b64": "ERERERERERERERERERERERERERERERERERERERERERE",
+                    "extra": true
+                }
+            }))
+            .is_err()
+        );
+    }
+
     fn fixture_session(id: u8, account: &str, current: u64) -> Arc<Session> {
         Arc::new(Session {
             id: format!("{id:064x}"),
@@ -1841,6 +2451,7 @@ mod tests {
                 )
                 .unwrap(),
             ),
+            relay_token_hash: "00".repeat(32),
             overflow_authority: None,
             expires_at: current + 900,
             activity: Activity::new(current),
@@ -2127,7 +2738,10 @@ mod failure_tests {
             code: SecureErrorCode::RateLimited,
             retry_at: None,
         });
-        assert_eq!(request_failure(Some(&limited), false)["code"], "RATE_LIMITED");
+        assert_eq!(
+            request_failure(Some(&limited), false)["code"],
+            "RATE_LIMITED"
+        );
     }
 
     #[tokio::test]
@@ -2148,6 +2762,7 @@ mod failure_tests {
                 )
                 .unwrap(),
             ),
+            relay_token_hash: "00".repeat(32),
             overflow_authority: None,
             expires_at: now() + 900,
             activity: Activity::new(now()),
@@ -2205,12 +2820,16 @@ mod failure_tests {
         }
     }
 
-    fn test_state(identity: Arc<Identity>, replays: Arc<crate::recovery::ReplayPool>) -> Arc<State> {
+    fn test_state(
+        identity: Arc<Identity>,
+        replays: Arc<crate::recovery::ReplayPool>,
+    ) -> Arc<State> {
         let auth_key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
         let config = test_config();
         let collector = crate::attestation::Collector::test_fixture();
         Arc::new(State {
             uploads: Mutex::new(crate::uploads::Uploads::default()),
+            media_jobs: Mutex::new(crate::durable::MediaJobRegistry::default()),
             config,
             identity,
             authorization_key: auth_key,
@@ -2229,6 +2848,7 @@ mod failure_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn missing_resume_returns_encrypted_resume_unavailable_instead_of_410() {
         use axum::body::to_bytes;
         use hpke::{Deserializable as _, Serializable as _, kem::X25519HkdfSha256};
@@ -2279,6 +2899,7 @@ mod failure_tests {
                 )
                 .unwrap(),
             ),
+            relay_token_hash: "00".repeat(32),
             overflow_authority: None,
             expires_at: now() + 900,
             activity: Activity::new(now()),
@@ -2295,13 +2916,11 @@ mod failure_tests {
             .to_owned();
         let mut secret = [0_u8; 32];
         context.export(ehbp::EXPORT_LABEL, &mut secret).unwrap();
-        let material = ehbp::derive_response_keys(
-            &secret,
-            &enc.to_bytes(),
-            &hex::decode(&nonce_hex).unwrap(),
-        )
-        .unwrap();
-        let cipher = <aes_gcm::Aes256Gcm as aes_gcm::KeyInit>::new_from_slice(&material.key).unwrap();
+        let material =
+            ehbp::derive_response_keys(&secret, &enc.to_bytes(), &hex::decode(&nonce_hex).unwrap())
+                .unwrap();
+        let cipher =
+            <aes_gcm::Aes256Gcm as aes_gcm::KeyInit>::new_from_slice(&material.key).unwrap();
         let encrypted = to_bytes(response.into_body(), 4096).await.unwrap();
         let nonce = ehbp::compute_nonce(&material.nonce_base, 0);
         let plaintext = <aes_gcm::Aes256Gcm as aes_gcm::aead::Aead>::decrypt(
@@ -2314,14 +2933,37 @@ mod failure_tests {
         assert_eq!(parsed, json!({"success":false,"code":"resume_unavailable"}));
 
         // Verify acquire_replay evicts finished/delivered entries when global 1-slot pool is exhausted.
-        let s1 = acquire_replay(&state, &session, std::slice::from_ref(&session), &"01".repeat(16))
+        let s1 = acquire_replay(
+            &state,
+            &session,
+            std::slice::from_ref(&session),
+            &"01".repeat(16),
+        )
+        .await
+        .unwrap();
+        assert!(
+            acquire_replay(
+                &state,
+                &session,
+                std::slice::from_ref(&session),
+                &"02".repeat(16)
+            )
             .await
-            .unwrap();
-        assert!(acquire_replay(&state, &session, std::slice::from_ref(&session), &"02".repeat(16)).await.is_none());
+            .is_none()
+        );
         s1.append(&json!({"kind":"terminal"})).await.unwrap();
         s1.mark_delivered();
         drop(s1);
-        assert!(acquire_replay(&state, &session, std::slice::from_ref(&session), &"02".repeat(16)).await.is_some());
+        assert!(
+            acquire_replay(
+                &state,
+                &session,
+                std::slice::from_ref(&session),
+                &"02".repeat(16)
+            )
+            .await
+            .is_some()
+        );
     }
 
     #[test]
