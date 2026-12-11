@@ -2,7 +2,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import type { GatewayClient } from './index.js';
 import type { ImageReference } from './image.js';
 
-export type VideoAspectRatio = '1:1' | '16:9' | '9:16';
+export type VideoAspectRatio = '1:1' | '16:9' | '9:16' | '4:3' | '3:4' | '3:2' | '2:3';
 export interface VideoQueueEstimate { position: number; estimatedWaitSeconds?: number }
 export interface VideoProgress { stage: 'queued' | 'generating' | 'finishing'; percent: number; queue?: VideoQueueEstimate }
 export interface GatewayVideo {
@@ -17,7 +17,7 @@ export interface VideoOptions {
   videoQueue?: boolean;
 }
 
-const RATIOS: ReadonlySet<string> = new Set(['1:1', '16:9', '9:16']);
+const RATIOS: ReadonlySet<string> = new Set(['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3']);
 const STAGES = ['queued', 'generating', 'finishing'] as const;
 const MAX_VIDEO_BYTES = 40 * 1024 * 1024;
 const MAX_DATA = 4 * Math.ceil(MAX_VIDEO_BYTES / 3);

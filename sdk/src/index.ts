@@ -91,7 +91,7 @@ const VIDEO_TIMEOUT_MS = 850_000;
 const VIDEO_QUEUE_TIMEOUT_MS = 2_110_000;
 const MIN_IMAGE_QUEUE_SESSION_SECONDS = 830;
 const MIN_VIDEO_QUEUE_SESSION_SECONDS = 600;
-const VIDEO_RATIOS: ReadonlySet<string> = new Set(['1:1', '16:9', '9:16']);
+const VIDEO_RATIOS: ReadonlySet<string> = new Set(['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3']);
 
 function parseVideoAspectRatios(value: unknown, enabled: boolean): VideoAspectRatio[] {
   if (!enabled) return [];

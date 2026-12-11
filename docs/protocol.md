@@ -213,7 +213,7 @@ use that worker's signed default, currently 2048 by 2048 for AstreaAI.
 
 Video requests (`op: "video"`) require one or two sealed image uploads bound to
 the same account, session, target request and model (with optional
-`opening_reference_index`, `aspect_ratio` in `"1:1" | "16:9" | "9:16"`, and
+`opening_reference_index`, `aspect_ratio` in `"1:1" | "16:9" | "9:16" | "4:3" | "3:4" | "3:2" | "2:3"`, and
 `duration_seconds`), stream bounded `video_progress` (including optional `queue`
 position and wait estimate while queued) and `video_chunk` frames, and receive a
 dedicated response budget covering the base64 expansion of 40 MiB plus 1 MiB of

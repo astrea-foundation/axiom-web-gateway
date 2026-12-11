@@ -1642,7 +1642,7 @@ mod tests {
                 "model": "near-model",
                 "prompt": "animate <Picture 1>",
                 "references": [],
-                "aspect_ratio": "4:3"
+                "aspect_ratio": "21:9"
             }))
             .is_err()
         );
