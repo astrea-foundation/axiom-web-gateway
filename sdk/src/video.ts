@@ -1,6 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import type { GatewayClient } from './index.js';
 import type { ImageReference } from './image.js';
+import { GatewayDurableResultReadyError } from './errors.js';
 
 export type VideoAspectRatio = '1:1' | '16:9' | '9:16';
 export interface VideoQueueEstimate { position: number; estimatedWaitSeconds?: number }
@@ -11,10 +12,17 @@ export interface GatewayVideo {
   source_image_ids: string[]; opening_reference_id?: string; chat_model_id?: string;
   evidence: Record<string, unknown>; usage: Record<string, unknown>;
 }
+export interface DurableDelivery {
+  jobToken: string;
+  deliveryKeyBase64Url: string;
+}
 export interface VideoOptions {
   model: string; prompt: string; references: ImageReference[];
   openingReferenceIndex?: number; aspectRatio?: VideoAspectRatio; durationSeconds?: number;
   videoQueue?: boolean;
+  requestId?: string;
+  delivery?: DurableDelivery;
+  onRecovery?: (attempt: number) => void;
 }
 
 const RATIOS: ReadonlySet<string> = new Set(['1:1', '16:9', '9:16']);
@@ -23,7 +31,7 @@ const MAX_VIDEO_BYTES = 40 * 1024 * 1024;
 const MAX_DATA = 4 * Math.ceil(MAX_VIDEO_BYTES / 3);
 const hex = (value: Uint8Array) => Array.from(value, b => b.toString(16).padStart(2, '0')).join('');
 
-function validMp4Header(bytes: Uint8Array): boolean {
+export function validMp4Header(bytes: Uint8Array): boolean {
   if (bytes.length < 12 || bytes.length > MAX_VIDEO_BYTES) return false;
   if (bytes[4] !== 0x66 || bytes[5] !== 0x74 || bytes[6] !== 0x79 || bytes[7] !== 0x70) return false;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -47,6 +55,71 @@ function validVideoProgress(next: VideoProgress, previous?: VideoProgress): bool
   return true;
 }
 
+export function validateDurableDelivery(delivery: DurableDelivery): { job_token: string; delivery_key_b64: string } {
+  if (!/^axj_[A-Za-z0-9_-]{43}$/.test(delivery.jobToken)) {
+    throw new Error('Invalid durable job token');
+  }
+  if (!/^[A-Za-z0-9_-]{43}$/.test(delivery.deliveryKeyBase64Url)) {
+    throw new Error('Invalid durable delivery key');
+  }
+  return {
+    job_token: delivery.jobToken,
+    delivery_key_b64: delivery.deliveryKeyBase64Url,
+  };
+}
+
+export function validateVideoPayload(
+  rawValue: unknown,
+  bytes: Uint8Array,
+  expectedSourceIds?: string[],
+  expectedOpeningId?: string,
+  expectedBase64Length?: number,
+): Omit<GatewayVideo, 'data'> {
+  const value = (rawValue && typeof rawValue === 'object' ? rawValue : {}) as {
+    upstream_response_verified?: boolean;
+    video?: {
+      requestId: string; mimeType: string; width: number; height: number;
+      frames: number; fps: number; seed: number; sha256: string;
+      sourceImageIds?: string[]; openingReferenceId?: string; chatModelId?: string;
+      evidence: Record<string, unknown>; usage: Record<string, unknown>;
+    };
+    video_data_length?: number;
+  };
+  const wire = value.video;
+  const video = wire ? {
+    request_id: wire.requestId,
+    mime_type: wire.mimeType as 'video/mp4',
+    width: wire.width,
+    height: wire.height,
+    frames: wire.frames,
+    fps: wire.fps,
+    seed: wire.seed,
+    sha256: wire.sha256,
+    source_image_ids: wire.sourceImageIds ?? [],
+    ...(wire.openingReferenceId ? { opening_reference_id: wire.openingReferenceId } : {}),
+    ...(wire.chatModelId ? { chat_model_id: wire.chatModelId } : {}),
+    evidence: wire.evidence,
+    usage: wire.usage,
+  } : undefined;
+  const base64Length = expectedBase64Length ?? (Math.ceil(bytes.length / 3) * 4);
+  if (value.upstream_response_verified !== true || !video || !bytes.length
+      || (value.video_data_length !== undefined && value.video_data_length !== base64Length)
+      || video.mime_type !== 'video/mp4' || !/^[a-f0-9]{64}$/.test(video.sha256)
+      || !/^[a-f0-9]{32}$/.test(video.request_id)
+      || !Number.isInteger(video.width) || !Number.isInteger(video.height) || video.width <= 0 || video.height <= 0
+      || !Number.isInteger(video.frames) || video.frames <= 0 || !Number.isInteger(video.fps) || video.fps <= 0
+      || !Number.isInteger(video.seed) || video.seed < 0
+      || (expectedSourceIds !== undefined && JSON.stringify(video.source_image_ids) !== JSON.stringify(expectedSourceIds))
+      || (expectedOpeningId !== undefined && video.opening_reference_id !== expectedOpeningId)
+      || video.usage?.responseVerified !== true || video.usage?.settled !== true || video.usage?.requestId !== video.request_id) {
+    throw new Error('Generated video binding failed');
+  }
+  if (!validMp4Header(bytes) || hex(sha256(bytes)) !== video.sha256) {
+    throw new Error('Generated video content digest or container failed');
+  }
+  return video;
+}
+
 /** Uploads and generated MP4 bytes stay in the browser and the attested endpoints.
  * Videos are returned only after authenticated terminal/EOF and content binding. */
 export async function requestVideo(
@@ -65,8 +138,15 @@ export async function requestVideo(
       || (options.durationSeconds !== undefined && (!Number.isInteger(options.durationSeconds) || options.durationSeconds <= 0))) {
     throw new Error('Provide a prompt and 1 or 2 ordered reference images');
   }
-  const requestId = crypto.randomUUID().replaceAll('-', '');
+  const requestId = options.requestId ?? crypto.randomUUID().replaceAll('-', '');
+  if (!/^[0-9a-f]{32}$/.test(requestId)) {
+    throw new Error('Invalid request identity');
+  }
+  const wireDelivery = options.delivery ? validateDurableDelivery(options.delivery) : undefined;
   const videoSession = await client.videoSession(signal);
+  if (wireDelivery && videoSession.durableJobs === false) {
+    throw new Error('Gateway does not support durable job delivery');
+  }
   let release: (() => void) | undefined;
   let started = false;
   try {
@@ -92,6 +172,7 @@ export async function requestVideo(
       ...(options.aspectRatio ? { aspect_ratio: options.aspectRatio } : {}),
       ...(options.durationSeconds !== undefined ? { duration_seconds: options.durationSeconds } : {}),
       video_queue: options.videoQueue ?? true,
+      ...(wireDelivery ? { delivery: wireDelivery } : {}),
     }, frame => {
       if (frame.kind === 'video_chunk') {
         const chunk = frame.data as { offset?: unknown; data?: unknown };
@@ -107,55 +188,30 @@ export async function requestVideo(
         previous = next;
         progress?.(next);
       }
-    }, { ...(signal ? { signal } : {}), requestId }) as {
-      upstream_response_verified?: boolean;
-      video?: {
-        requestId: string; mimeType: string; width: number; height: number;
-        frames: number; fps: number; seed: number; sha256: string;
-        sourceImageIds?: string[]; openingReferenceId?: string; chatModelId?: string;
-        evidence: Record<string, unknown>; usage: Record<string, unknown>;
-      };
-      video_data_length?: number;
-    };
-    const wire = value.video;
-    const video = wire ? {
-      request_id: wire.requestId,
-      mime_type: wire.mimeType as 'video/mp4',
-      width: wire.width,
-      height: wire.height,
-      frames: wire.frames,
-      fps: wire.fps,
-      seed: wire.seed,
-      sha256: wire.sha256,
-      source_image_ids: wire.sourceImageIds ?? [],
-      ...(wire.openingReferenceId ? { opening_reference_id: wire.openingReferenceId } : {}),
-      ...(wire.chatModelId ? { chat_model_id: wire.chatModelId } : {}),
-      evidence: wire.evidence,
-      usage: wire.usage,
-    } : undefined;
-    const expectedOpening = options.openingReferenceIndex !== undefined ? references[options.openingReferenceIndex]?.id : undefined;
-    if (value.upstream_response_verified !== true || !video || value.video_data_length !== length || !length
-        || video.mime_type !== 'video/mp4' || !/^[a-f0-9]{64}$/.test(video.sha256)
-        || !/^[a-f0-9]{32}$/.test(video.request_id)
-        || !Number.isInteger(video.width) || !Number.isInteger(video.height) || video.width <= 0 || video.height <= 0
-        || !Number.isInteger(video.frames) || video.frames <= 0 || !Number.isInteger(video.fps) || video.fps <= 0
-        || !Number.isInteger(video.seed) || video.seed < 0
-        || JSON.stringify(video.source_image_ids) !== JSON.stringify(references.map(r => r.id))
-        || (expectedOpening !== undefined && video.opening_reference_id !== expectedOpening)
-        || video.usage?.responseVerified !== true || video.usage?.settled !== true || video.usage?.requestId !== video.request_id) {
-      throw new Error('Generated video binding failed');
+    }, {
+      ...(signal ? { signal } : {}),
+      requestId,
+      onResumeReset: () => { chunks.length = 0; length = 0; },
+      ...(options.onRecovery ? { onRecovery: options.onRecovery } : {}),
+    }) as Record<string, unknown>;
+    if (value?.durable_dropbox_ready === true) {
+      throw new GatewayDurableResultReadyError(requestId);
     }
+    if (!length) throw new Error('Generated video binding failed');
     const data = chunks.join('');
     const bytes = Uint8Array.from(atob(data), char => char.charCodeAt(0));
     try {
-      if (!validMp4Header(bytes) || hex(sha256(bytes)) !== video.sha256) {
-        throw new Error('Generated video content digest or container failed');
-      }
+      const expectedOpening = options.openingReferenceIndex !== undefined ? references[options.openingReferenceIndex]?.id : undefined;
+      const video = validateVideoPayload(value, bytes, references.map(r => r.id), expectedOpening, length);
+      return { ...video, data };
     } finally { bytes.fill(0); }
-    return { ...video, data };
   } catch (error) {
-    if (started) await videoSession.rpc({ op: 'cancel', target_request_id: requestId }, () => {}, { signal: AbortSignal.timeout(5000) }).catch(() => {});
-    if (release) await videoSession.rpc({ op: 'upload_abort', target_request_id: requestId }, () => {}, { signal: AbortSignal.timeout(5000) }).catch(() => {});
+    if (started && (!options.delivery || signal?.aborted === true)) {
+      await videoSession.rpc({ op: 'cancel', target_request_id: requestId }, () => {}, { signal: AbortSignal.timeout(5000) }).catch(() => {});
+    }
+    if (release && (!started || !options.delivery || signal?.aborted === true)) {
+      await videoSession.rpc({ op: 'upload_abort', target_request_id: requestId }, () => {}, { signal: AbortSignal.timeout(5000) }).catch(() => {});
+    }
     throw error;
   } finally {
     release?.();

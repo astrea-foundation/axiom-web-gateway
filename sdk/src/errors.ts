@@ -31,6 +31,15 @@ export class GatewayRestartedError extends GatewaySessionError {
   }
 }
 
+/** Emitted when a resumed durable job finished and its in-enclave media buffer
+ * has already been evicted, leaving the authenticated drop-box artifact ready. */
+export class GatewayDurableResultReadyError extends Error {
+  constructor(readonly jobId: string) {
+    super('Durable job completed in cloud drop-box');
+    this.name = 'GatewayDurableResultReadyError';
+  }
+}
+
 export function sessionRejection(code: unknown): GatewaySessionError {
   return new GatewaySessionError(code === 'session_capacity' || code === 'session_expired' || code === 'session_closed' ? code : 'session_rejected');
 }

@@ -1,0 +1,284 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createCipheriv, createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import {
+  DURABLE_JOB_PROTOCOL,
+  GatewayClient,
+  GatewayDurableResultReadyError,
+  generateDurableDeliveryKey,
+  openDurableImageArtifact,
+  openDurableVideoArtifact,
+  requestImage,
+  requestVideo,
+} from '../src/index.js';
+import { PROTOCOL } from '../src/frames.js';
+
+const RUST_AUTH_KEY = '2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12';
+const RUST_SHA256 = '8ce2adc373edcc9f2a21ccdc6edc0d7e9b9fa29adb1841b6294e96fa915dacc1';
+const RUST_B64 =
+  'QVhESgEiIiIiIiIiIiIiIiIX9wTfu+3vLYpLsV8nysvvPfK1iwXsgS8nPWuKZYRIaSodhnRiitX8JDePco88aw+Rs/wD9xMYn9YViJiACo3TGu1+WTPkM3OJAFTwdYicbYefjxxoh7U3ezvz3FfGZLuqbXFsHCT+Iii+12xWLu9WF2uPxj1wtVjwSwhAYopLriHqiZnwZExRJjRwoJxjTGphYWiIxZZcd23KCSQFdUBlOUppP3SQTeSRQR1qN4a9C9Az5sdkojt1mhzCn+wBoQuK4KCgNlE+aPqpFHZfjrYdmApyIiuHhQXnZxO/euFqUhgJh5eiDg2SSbriSjVOUXMNCA5cJHk8JWsZNJum5DbP97lOht+9niJLjxtl2NSSbBRLmklVjtErGW6bgRYgXmxHHC9EgwAAX+NVzX7B5816zWTfFe/laGayYx1kCOPcncyeXfGD2I9h9+4OW+f5VUvLJFY/L8RAtAXK7qUyhtD7mRrA+ulPsnENRQ0a5qyyVtEqEtqBdTE8U32zzyDrQ2Ru8mBx2dKfqaqo4eT5WIkOxRf4RaXm9QpkH0KA8c5iVX2scYZDJPypF4rGsOfVb183ZP2cVkFabkOPZrp30XGbkgDQVQSeW7/t9W80xvr18t3AG1JHKiuxgyZimJch+b58xj9X1/1T+6mhSebKLUrJyL6H70CFs11RBgJa6qPTziStklZLqDyFO2PWKErVSl6usNamUw2TnYCl2KkKoHeVB3zW78TiFv2QGgB9tgjgdfQ4ttPDvCupW5wPo2StLhh/8nsTw8SAfQlAQuZudN6MQO6FP2YLhz3TwKq2z96oHnQVNd2gm8wmgqPzzOVYbOnKSY13slTr50zD/7OvWAHE+pHIyKbMvNwkTpOWLC3XbUoUODd7l4OWoonhkBZPr1MUtPZRvTsNa/soia6GqJ8qm7oBnncGyAvUP5pVjXjhF3T5FStFVJwq893fsBgFAoJtJ+c1rVFa/n0LKoytSFqQ1EN9dI4OH2vDFL5RqnVUED7tPCNjaY1jjUyLfuV+0OSpgzEOecXQ/3SkzYlbQZw5Rp10jw2rzfXbt10bw7oHBvaWA/naDB9+v7P7S/wCykKFQkEox9AVHCjc9gSRJMe3XolYv7vOixDEpf4brYNdqaV0IGPjIkzC5suc8mfeCL7Z8fNDLMFq+k2FG8oITPjKNZLBxC08MrXyo1EtdyiddC3ofinQrncfuGeKIjUzlAtjG1FWq6ZyPHP5O5hIflVJYc7Lc+6ZOZ2GZ67/OHwj3dKtcpohNiNXZaOdARR3quUt53fd9TTKRWN2+xycje8ea5v7Q9xMr8zZCYkwbOxkSBjbJtRjVVAFLsn4fF4lJX0DVeQJI/Q6EoTi2cKfHQ==';
+const RUST_DELIVERY_KEY = Buffer.alloc(32, 0x11).toString('base64url');
+const RUST_JOB_ID = 'ab'.repeat(16);
+
+const MP4_BYTES = Buffer.from([
+  0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70,
+  0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x02, 0x00,
+  0x69, 0x73, 0x6f, 0x6d,
+]);
+const MP4_SHA256 = createHash('sha256').update(MP4_BYTES).digest('hex');
+const PNG_BYTES = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+  'base64',
+);
+const PNG_SHA256 = createHash('sha256').update(PNG_BYTES).digest('hex');
+
+function sealNodeArtifact(params: {
+  jobId: string;
+  kind: 'video' | 'image';
+  mimeType: string;
+  rawMedia: Buffer;
+  result: Record<string, unknown>;
+  deliveryKeyB64u: string;
+  overrideAuthHex?: string;
+}) {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const spki = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
+  const pubHex = params.overrideAuthHex ?? spki.subarray(spki.length - 32).toString('hex');
+  const mediaDigest = createHash('sha256').update(params.rawMedia).digest();
+  const meta = {
+    protocol: DURABLE_JOB_PROTOCOL,
+    job_id: params.jobId,
+    kind: params.kind,
+    result: params.result,
+    media_mime_type: params.mimeType,
+    media_length: params.rawMedia.length,
+    media_sha256: mediaDigest.toString('hex'),
+    gateway_authorization_key: pubHex,
+    created_at: 1765000000,
+  };
+  const metaBytes = Buffer.from(JSON.stringify(meta));
+  const sigInput = Buffer.concat([
+    Buffer.from('axiom-durable-job-result-v1\0'),
+    createHash('sha256').update(metaBytes).digest(),
+    mediaDigest,
+  ]);
+  const sig = sign(null, sigInput, privateKey);
+  const metaLen = Buffer.alloc(4);
+  metaLen.writeUInt32BE(metaBytes.length, 0);
+  const plaintext = Buffer.concat([metaLen, metaBytes, sig, params.rawMedia]);
+  const key = Buffer.from(params.deliveryKeyB64u.replaceAll('-', '+').replaceAll('_', '/') + '=', 'base64');
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, nonce);
+  cipher.setAAD(Buffer.from(`axiom-durable-job-v1\0${params.jobId}\0${params.kind}\0${pubHex}`));
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
+  const ciphertext = Buffer.concat([Buffer.from('AXDJ'), Buffer.from([1]), nonce, encrypted]);
+  return {
+    ciphertext: new Uint8Array(ciphertext),
+    sha256: createHash('sha256').update(ciphertext).digest('hex'),
+    authKeyHex: spki.subarray(spki.length - 32).toString('hex'),
+  };
+}
+
+test('Rust-sealed durable video drop-box vector decrypts, verifies Ed25519 signature, and binds MP4', async () => {
+  const ciphertext = new Uint8Array(Buffer.from(RUST_B64, 'base64'));
+  const video = await openDurableVideoArtifact({
+    ciphertext,
+    expectedSha256: RUST_SHA256,
+    jobId: RUST_JOB_ID,
+    kind: 'video',
+    deliveryKeyBase64Url: RUST_DELIVERY_KEY,
+    expectedGatewayAuthKey: RUST_AUTH_KEY,
+    expectedSourceImageIds: ['img_' + '1'.repeat(32)],
+  });
+  assert.equal(video.data, MP4_BYTES.toString('base64'));
+  assert.equal(video.sha256, MP4_SHA256);
+  assert.equal(video.request_id, RUST_JOB_ID);
+  assert.equal(video.width, 768);
+  assert.equal(video.frames, 124);
+  assert.equal(video.usage.settled, true);
+});
+
+test('durable drop-box verification rejects tampering, wrong keys, unsettled billing, and container substitution', async () => {
+  const rustCipher = new Uint8Array(Buffer.from(RUST_B64, 'base64'));
+  await assert.rejects(openDurableVideoArtifact({
+    ciphertext: rustCipher, expectedSha256: '0'.repeat(64), jobId: RUST_JOB_ID, kind: 'video',
+    deliveryKeyBase64Url: RUST_DELIVERY_KEY, expectedGatewayAuthKey: RUST_AUTH_KEY,
+  }), /digest mismatch/);
+  await assert.rejects(openDurableVideoArtifact({
+    ciphertext: rustCipher, expectedSha256: RUST_SHA256, jobId: RUST_JOB_ID, kind: 'video',
+    deliveryKeyBase64Url: generateDurableDeliveryKey(), expectedGatewayAuthKey: RUST_AUTH_KEY,
+  }));
+  await assert.rejects(openDurableVideoArtifact({
+    ciphertext: rustCipher, expectedSha256: RUST_SHA256, jobId: 'cd'.repeat(16), kind: 'video',
+    deliveryKeyBase64Url: RUST_DELIVERY_KEY, expectedGatewayAuthKey: RUST_AUTH_KEY,
+  }));
+  await assert.rejects(openDurableVideoArtifact({
+    ciphertext: rustCipher, expectedSha256: RUST_SHA256, jobId: RUST_JOB_ID, kind: 'video',
+    deliveryKeyBase64Url: RUST_DELIVERY_KEY, expectedGatewayAuthKey: '00'.repeat(32),
+  }));
+  const corrupted = new Uint8Array(rustCipher);
+  corrupted[corrupted.length - 1]! ^= 1;
+  await assert.rejects(openDurableVideoArtifact({
+    ciphertext: corrupted,
+    expectedSha256: createHash('sha256').update(corrupted).digest('hex'),
+    jobId: RUST_JOB_ID,
+    kind: 'video',
+    deliveryKeyBase64Url: RUST_DELIVERY_KEY,
+    expectedGatewayAuthKey: RUST_AUTH_KEY,
+  }));
+
+  // Valid outer AES-GCM + Ed25519 signature, but unsettled billing or wrong source list must still fail.
+  const deliveryKey = generateDurableDeliveryKey();
+  const jobId = 'de'.repeat(16);
+  const reqId = 'fe'.repeat(16);
+  const unsettled = sealNodeArtifact({
+    jobId, kind: 'video', mimeType: 'video/mp4', rawMedia: MP4_BYTES, deliveryKeyB64u: deliveryKey,
+    result: {
+      upstream_response_verified: true,
+      video: {
+        requestId: reqId, mimeType: 'video/mp4', width: 768, height: 768, frames: 124, fps: 24, seed: 1,
+        sha256: MP4_SHA256, sourceImageIds: ['img_' + '2'.repeat(32)],
+        evidence: { state: 'verified' }, usage: { requestId: reqId, responseVerified: true, settled: false },
+      },
+    },
+  });
+  await assert.rejects(openDurableVideoArtifact({
+    ciphertext: unsettled.ciphertext, expectedSha256: unsettled.sha256, jobId, kind: 'video',
+    deliveryKeyBase64Url: deliveryKey, expectedGatewayAuthKey: unsettled.authKeyHex,
+  }), /binding failed/);
+
+  // Valid PNG durable image succeeds, while mismatched source list rejects.
+  const imgJobId = 'bc'.repeat(16);
+  const imgSealed = sealNodeArtifact({
+    jobId: imgJobId, kind: 'image', mimeType: 'image/png', rawMedia: PNG_BYTES, deliveryKeyB64u: deliveryKey,
+    result: {
+      upstream_response_verified: true,
+      image: {
+        requestId: reqId, mimeType: 'image/png', width: 1, height: 1, sha256: PNG_SHA256,
+        sourceImageIds: ['ref-1'], evidence: { state: 'verified' },
+        usage: { requestId: reqId, responseVerified: true, settled: true },
+      },
+    },
+  });
+  const openedImg = await openDurableImageArtifact({
+    ciphertext: imgSealed.ciphertext, expectedSha256: imgSealed.sha256, jobId: imgJobId, kind: 'image',
+    deliveryKeyBase64Url: deliveryKey, expectedGatewayAuthKey: imgSealed.authKeyHex, expectedSourceImageIds: ['ref-1'],
+  });
+  assert.equal(openedImg.data, PNG_BYTES.toString('base64'));
+  await assert.rejects(openDurableImageArtifact({
+    ciphertext: imgSealed.ciphertext, expectedSha256: imgSealed.sha256, jobId: imgJobId, kind: 'image',
+    deliveryKeyBase64Url: deliveryKey, expectedGatewayAuthKey: imgSealed.authKeyHex, expectedSourceImageIds: ['wrong'],
+  }));
+});
+
+const frameLine = (requestId: string, sequence: number, kind: string, data: unknown) =>
+  JSON.stringify({ protocol: PROTOCOL, request_id: requestId, sequence, kind, data }) + '\n';
+const completeBody = (requestId: string, lines: string[], result: unknown) => {
+  const prefix = lines.join('');
+  return prefix + frameLine(requestId, lines.length, 'terminal', {
+    success: true,
+    transcript_sha256: createHash('sha256').update(prefix).digest('hex'),
+    result,
+  });
+};
+
+async function mediaFixture(handler: (operation: Record<string, unknown>) => Promise<Response>, durableJobs = true) {
+  const key = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+  const publicKey = await crypto.subtle.exportKey('jwk', key.publicKey);
+  const client = Object.assign(Object.create(GatewayClient.prototype), {
+    options: { gatewayOrigin: 'https://gateway.invalid' },
+    proof: { policy_expires_at: Date.now() / 1000 + 600, evidence_expires_at: Date.now() / 1000 + 600, encryption_key: 'a'.repeat(64) },
+    expires: Date.now() / 1000 + 600, session: 'fixture', key: key.privateKey, publicKey,
+    resumable: true, durableJobs,
+    lifecycle: { enter: () => () => {}, acknowledge: () => {}, retain: () => () => {} },
+    transport: { request: async (_url: string, init: RequestInit) => handler(JSON.parse(JSON.parse(init.body as string).payload)) },
+  }) as GatewayClient;
+  client.videoSession = async () => client;
+  client.imageSession = async () => client;
+  return client;
+}
+
+test('Layer 1 resumes video & image streams across mid-chunk interruptions without cancelling durable work', async () => {
+  const jobId = '12'.repeat(16);
+  const reqId = '34'.repeat(16);
+  const ops: string[] = [];
+  const mp4B64 = MP4_BYTES.toString('base64');
+  const half = Math.floor(mp4B64.length / 2 / 4) * 4;
+  const videoResult = {
+    upstream_response_verified: true,
+    video_data_length: mp4B64.length,
+    video: {
+      requestId: reqId, mimeType: 'video/mp4', width: 768, height: 768, frames: 124, fps: 24, seed: 7,
+      sha256: MP4_SHA256, sourceImageIds: ['ref-a'],
+      evidence: { state: 'verified' }, usage: { requestId: reqId, responseVerified: true, settled: true },
+    },
+  };
+  let attempt = 0;
+  const client = await mediaFixture(async operation => {
+    ops.push(String(operation.op));
+    if (operation.op === 'upload_begin') return new Response(completeBody(String(operation.request_id), [], { upload_id: '56'.repeat(16) }), { headers: { 'ehbp-response-nonce': 'a'.repeat(64) } });
+    if (operation.op === 'upload_chunk') return new Response(completeBody(String(operation.request_id), [], { stored: true }), { headers: { 'ehbp-response-nonce': 'a'.repeat(64) } });
+    attempt++;
+    if (attempt === 1) {
+      // Interrupted right after delivering only the first half chunk!
+      const partial = frameLine(jobId, 0, 'video_progress', { stage: 'generating', percent: 50 })
+        + frameLine(jobId, 1, 'video_chunk', { offset: 0, data: mp4B64.slice(0, half) });
+      return new Response(partial, { headers: { 'ehbp-response-nonce': 'a'.repeat(64) } });
+    }
+    const resumed = [
+      frameLine(jobId, 0, 'video_chunk', { offset: 0, data: mp4B64 }),
+    ];
+    return new Response(completeBody(jobId, resumed, videoResult), { headers: { 'ehbp-response-nonce': 'a'.repeat(64) } });
+  });
+
+  const video = await requestVideo(client, {
+    model: 'near:test', prompt: 'test <Picture 1>',
+    references: [{ id: 'ref-a', bytes: new Uint8Array(PNG_BYTES), mimeType: 'image/png' }],
+    requestId: jobId,
+    delivery: { jobToken: 'axj_' + 'A'.repeat(43), deliveryKeyBase64Url: generateDurableDeliveryKey() },
+  });
+  assert.equal(video.data, mp4B64);
+  assert.equal(ops.filter(o => o === 'video').length, 1);
+  assert.equal(ops.filter(o => o === 'resume').length, 1);
+  assert.equal(ops.includes('cancel'), false);
+});
+
+test('durable mode never cancels on persistent disconnect or durable_dropbox_ready, but cancels on explicit abort', async () => {
+  const jobId = '78'.repeat(16);
+  const ops: string[] = [];
+  const client = await mediaFixture(async operation => {
+    ops.push(String(operation.op));
+    if (operation.op === 'cancel') return new Response(completeBody(String(operation.request_id), [], { cancelled: true }), { headers: { 'ehbp-response-nonce': 'a'.repeat(64) } });
+    if (operation.op === 'resume') {
+      return new Response(completeBody(jobId, [], { durable_dropbox_ready: true, job_id: jobId }), { headers: { 'ehbp-response-nonce': 'a'.repeat(64) } });
+    }
+    // Initial image stream cuts before completion.
+    return new Response(frameLine(jobId, 0, 'image_progress', { stage: 'generating', percent: 10 }), { headers: { 'ehbp-response-nonce': 'a'.repeat(64) } });
+  });
+
+  await assert.rejects(
+    requestImage(client, {
+      model: 'm', prompt: 'sunset', requestId: jobId,
+      delivery: { jobToken: 'axj_' + 'B'.repeat(43), deliveryKeyBase64Url: generateDurableDeliveryKey() },
+    }),
+    (err: unknown) => err instanceof GatewayDurableResultReadyError && err.jobId === jobId,
+  );
+  assert.equal(ops.includes('cancel'), false);
+
+  // Explicit abort in durable mode MUST still send op: 'cancel'!
+  const abortOps: string[] = [];
+  const controller = new AbortController();
+  const abortClient = await mediaFixture(async operation => {
+    abortOps.push(String(operation.op));
+    if (operation.op === 'image') {
+      controller.abort(new Error('User stopped'));
+      return new Response(frameLine(jobId, 0, 'image_progress', { stage: 'generating', percent: 10 }), { headers: { 'ehbp-response-nonce': 'a'.repeat(64) } });
+    }
+    return new Response(completeBody(String(operation.request_id), [], { cancelled: true }), { headers: { 'ehbp-response-nonce': 'a'.repeat(64) } });
+  });
+  await assert.rejects(requestImage(abortClient, {
+    model: 'm', prompt: 'sunset', requestId: jobId,
+    delivery: { jobToken: 'axj_' + 'C'.repeat(43), deliveryKeyBase64Url: generateDurableDeliveryKey() },
+  }, undefined, controller.signal));
+  assert.equal(abortOps.includes('cancel'), true);
+});
