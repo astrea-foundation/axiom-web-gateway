@@ -6,7 +6,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { PROTOCOL, readFrames, type Frame } from './frames.js';
 import { delegationDeadline } from './expiry.js';
 import { ProofRefresh } from './proof.js';
-import { GatewayAccountError, GatewaySessionError, GatewayStreamInterruptedError, sessionRejection } from './errors.js';
+import { GatewayAccountError, GatewayBadRequestError, GatewayRestartedError, GatewaySessionError, GatewayStreamInterruptedError, sessionRejection } from './errors.js';
 import { SessionLifecycle } from './session-lifecycle.js';
 import type { VideoAspectRatio } from './video.js';
 export { GatewayAccountError, GatewaySessionError, GatewayRestartedError, GatewayRequestError, GatewayStreamInterruptedError } from './errors.js';
@@ -161,9 +161,22 @@ export class GatewayClient {
 
   async verify(signal?: AbortSignal): Promise<VerifiedGateway> {
     if (!this.available) throw new GatewaySessionError('session_expired');
-    await this.proofRefresh.refresh(signal);
+    try {
+      await this.proofRefresh.refresh(signal);
+    } catch (error) {
+      if (error instanceof GatewaySessionError) {
+        this.invalidateLifecycle();
+      }
+      throw error;
+    }
     if (!this.available) throw new GatewaySessionError('session_expired');
     return this.proof;
+  }
+
+  private invalidateLifecycle(): void {
+    if (typeof (this.lifecycle as { invalidate?: () => void } | undefined)?.invalidate === 'function') {
+      this.lifecycle.invalidate();
+    }
   }
 
   static async connect(options: GatewayOptions, signal?: AbortSignal): Promise<GatewayClient> {
@@ -258,6 +271,7 @@ export class GatewayClient {
       const signal = AbortSignal.any([AbortSignal.timeout(timeout), ...(options.signal ? [options.signal] : [])]);
       let seen = -1;
       const acceptedDigest = sha256.create();
+      let streamReachedServer = false;
       // Every replay is authenticated and hashed from sequence zero. Only
       // already-delivered display frames are suppressed, never verification.
       for (let attempt = 0; ; attempt++) {
@@ -266,6 +280,7 @@ export class GatewayClient {
         const replayDigest = sha256.create();
         let prefixMatched = previousSeen < 0;
         const deliver = (frame: Frame) => {
+          streamReachedServer = true;
           const bytes = encoder.encode(JSON.stringify(frame));
           replayDigest.update(bytes);
           if (frame.sequence <= previousSeen) {
@@ -280,12 +295,29 @@ export class GatewayClient {
         };
         try {
           const result = await this.requestRpc(attempt === 0 ? operation : { op: 'resume', target_request_id: requestId }, deliver,
-            { signal, imageQueue, requestId: attempt === 0 ? requestId : random(16), ...(attempt ? { responseRequestId: requestId } : {}) });
+            {
+              signal,
+              imageQueue,
+              requestId: attempt === 0 ? requestId : random(16),
+              onResponse: () => { streamReachedServer = true; },
+              ...(attempt ? { responseRequestId: requestId } : {}),
+            });
           if (!prefixMatched) throw new Error('Gateway replay omitted accepted frames');
           return result;
         } catch (error) {
           signal.throwIfAborted();
-          if (operation.op !== 'infer' || !this.resumable || attempt >= 2 || !(error instanceof GatewayStreamInterruptedError)) throw error;
+          if (error instanceof GatewayStreamInterruptedError && error.reachedServer) {
+            streamReachedServer = true;
+          }
+          if (
+            operation.op !== 'infer' ||
+            !this.resumable ||
+            attempt >= 2 ||
+            !(error instanceof GatewayStreamInterruptedError) ||
+            !streamReachedServer
+          ) {
+            throw error;
+          }
           options.onRecovery?.(attempt + 1);
           await recoveryDelay(attempt + 1, signal);
         }
@@ -295,31 +327,35 @@ export class GatewayClient {
   }
 
   private async requestRpc(operation: Parameters<GatewayClient['rpc']>[0] | { op: 'heartbeat' | 'session_close' } | { op: 'resume'; target_request_id: string },
-    onProvisional: (frame: Frame) => void, options: { signal?: AbortSignal; requestId?: string; responseRequestId?: string; imageQueue?: boolean }): Promise<unknown> {
+    onProvisional: (frame: Frame) => void, options: { signal?: AbortSignal; requestId?: string; responseRequestId?: string; imageQueue?: boolean; onResponse?: () => void }): Promise<unknown> {
     const started = Date.now();
-    if (this.expires <= now() || this.proof.policy_expires_at <= now()) throw new GatewaySessionError('session_expired');
-    if (this.proof.evidence_expires_at <= now() + 30) {
-      await this.proofRefresh.refresh(options.signal);
-    }
-    if (options.signal?.aborted) options.signal.throwIfAborted();
-    if (this.expires <= now() || this.proof.policy_expires_at <= now() || this.proof.evidence_expires_at <= now()) throw new GatewaySessionError('session_expired');
-    const requestId = options.requestId ?? random(16);
-    if (!/^[0-9a-f]{32}$/.test(requestId)) throw new Error('Invalid request identity');
-    const payload = JSON.stringify({ request_id: requestId, ...operation, ...(options.imageQueue ? { image_queue: true } : {}) });
-    if (encoder.encode(payload).length > 3 * 1024 * 1024) throw new Error('Gateway request exceeds limit');
-    const proof = await GatewayClient.authorize(this.key, this.publicKey, this.session, this.options.gatewayOrigin + '/v1/rpc', this.proof.encryption_key, payload);
-    const timeout = operation.op === 'video'
-      ? (operation.video_queue ? VIDEO_QUEUE_TIMEOUT_MS : VIDEO_TIMEOUT_MS)
-      : (options.imageQueue ? IMAGE_QUEUE_TIMEOUT_MS : RPC_TIMEOUT_MS);
-    const signal = AbortSignal.any([AbortSignal.timeout(timeout), ...(options.signal ? [options.signal] : [])]);
-    signal.throwIfAborted();
+    options.signal?.throwIfAborted();
+    let activeSignal: AbortSignal | undefined = options.signal;
     try {
+      if (this.expires <= now() || this.proof.policy_expires_at <= now()) throw new GatewaySessionError('session_expired');
+      if (this.proof.evidence_expires_at <= now() + 30) {
+        await this.proofRefresh.refresh(options.signal);
+      }
+      if (options.signal?.aborted) options.signal.throwIfAborted();
+      if (this.expires <= now() || this.proof.policy_expires_at <= now() || this.proof.evidence_expires_at <= now()) throw new GatewaySessionError('session_expired');
+      const requestId = options.requestId ?? random(16);
+      if (!/^[0-9a-f]{32}$/.test(requestId)) throw new Error('Invalid request identity');
+      const payload = JSON.stringify({ request_id: requestId, ...operation, ...(options.imageQueue ? { image_queue: true } : {}) });
+      if (encoder.encode(payload).length > 3 * 1024 * 1024) throw new Error('Gateway request exceeds limit');
+      const proof = await GatewayClient.authorize(this.key, this.publicKey, this.session, this.options.gatewayOrigin + '/v1/rpc', this.proof.encryption_key, payload);
+      const timeout = operation.op === 'video'
+        ? (operation.video_queue ? VIDEO_QUEUE_TIMEOUT_MS : VIDEO_TIMEOUT_MS)
+        : (options.imageQueue ? IMAGE_QUEUE_TIMEOUT_MS : RPC_TIMEOUT_MS);
+      const signal = AbortSignal.any([AbortSignal.timeout(timeout), ...(options.signal ? [options.signal] : [])]);
+      activeSignal = signal;
+      signal.throwIfAborted();
       const response = await this.transport.request(this.options.gatewayOrigin + '/v1/rpc', {
         method: 'POST', body: JSON.stringify({ protocol: PROTOCOL, session_id: this.session, proof, payload }),
         credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal,
       });
       signal.throwIfAborted();
       GatewayClient.encrypted(response);
+      options.onResponse?.();
       const result = (await readFrames(response.body!, options.responseRequestId ?? requestId, frame => {
         signal.throwIfAborted();
         onProvisional(frame);
@@ -333,7 +369,26 @@ export class GatewayClient {
     } catch (error) {
       // Buffered authenticated responses can finish after caller cancellation.
       // Cancellation must never be translated into permission to replay.
-      signal.throwIfAborted();
+      activeSignal?.throwIfAborted();
+      if (error instanceof GatewayBadRequestError && this.proofRefresh) {
+        const probeSignal = AbortSignal.any([AbortSignal.timeout(15_000), ...(options.signal ? [options.signal] : [])]);
+        let restarted = false;
+        try {
+          await this.proofRefresh.refresh(probeSignal);
+        } catch (refreshError) {
+          if (refreshError instanceof GatewayRestartedError) {
+            restarted = true;
+            this.invalidateLifecycle();
+            throw refreshError;
+          }
+        }
+        if (!restarted) {
+          throw error;
+        }
+      }
+      if (error instanceof GatewaySessionError) {
+        this.invalidateLifecycle();
+      }
       throw error;
     }
   }

@@ -50,6 +50,7 @@ pub struct State {
     pub collector: RwLock<Arc<Collector>>,
     pub sessions: Mutex<BTreeMap<String, Arc<Session>>>,
     pub active: Mutex<BTreeMap<(String, String), ActiveRequest>>,
+    pub replays: Arc<crate::recovery::ReplayPool>,
     pub lease: Mutex<Option<Lease>>,
     pub slots: Arc<Semaphore>,
     pub proof_slots: Arc<Semaphore>,
@@ -352,7 +353,7 @@ impl State {
             .json(&document)
             .send()
             .await?;
-        serde_json::from_slice(&chutes_image::bounded(response, 4096).await?)
+        serde_json::from_slice(&chutes_image::bounded_account(response, 4096).await?)
             .context("invalid image overflow authorization response")
     }
 }
@@ -629,7 +630,9 @@ async fn rpc(
     };
     // Reclaim terminal buffers on every RPC; memory is globally bounded even
     // when tabs disappear without closing their sessions.
-    for entry in state.sessions.lock().await.values() {
+    let sessions_snapshot: Vec<Arc<Session>> =
+        state.sessions.lock().await.values().cloned().collect();
+    for entry in &sessions_snapshot {
         entry
             .replies
             .lock()
@@ -640,14 +643,7 @@ async fn rpc(
         return resume_response(&state, &session, target_request_id, reply, activity).await;
     }
     let buffer = if matches!(payload.operation, Operation::Infer { .. }) {
-        let mut replies = session.replies.lock().await;
-        if replies.len() < 4 && !replies.contains_key(&payload.request_id) {
-            crate::recovery::Replay::new().inspect(|log| {
-                replies.insert(payload.request_id.clone(), Arc::clone(log));
-            })
-        } else {
-            None
-        }
+        acquire_replay(&state, &session, &sessions_snapshot, &payload.request_id).await
     } else {
         None
     };
@@ -717,6 +713,71 @@ async fn rpc(
     )
 }
 
+fn evict_finished_reply(replies: &mut BTreeMap<String, Arc<crate::recovery::Replay>>) -> bool {
+    let target = replies
+        .iter()
+        .filter(|(_, log)| log.is_finished())
+        .min_by_key(|(_, log)| (!log.is_delivered(), log.expires_at()))
+        .map(|(id, _)| id.clone());
+    if let Some(id) = target {
+        replies.remove(&id);
+        true
+    } else {
+        false
+    }
+}
+
+async fn acquire_replay(
+    state: &State,
+    session: &Session,
+    sessions: &[Arc<Session>],
+    request_id: &str,
+) -> Option<Arc<crate::recovery::Replay>> {
+    {
+        let mut replies = session.replies.lock().await;
+        if replies.contains_key(request_id) {
+            return None;
+        }
+        if replies.len() >= 4 && !evict_finished_reply(&mut replies) {
+            return None;
+        }
+        if let Some(log) = crate::recovery::Replay::new_in(&state.replays) {
+            replies.insert(request_id.to_owned(), Arc::clone(&log));
+            return Some(log);
+        }
+    }
+    let mut candidate: Option<(usize, String, bool, u64)> = None;
+    for (idx, entry) in sessions.iter().enumerate() {
+        let replies = entry.replies.lock().await;
+        for (id, log) in replies.iter() {
+            if !log.is_finished() {
+                continue;
+            }
+            let delivered = log.is_delivered();
+            let expires = log.expires_at();
+            if candidate
+                .as_ref()
+                .is_none_or(|(_, _, d, e)| (!delivered, expires) < (!*d, *e))
+            {
+                candidate = Some((idx, id.clone(), delivered, expires));
+            }
+        }
+    }
+    if let Some((idx, id, _, _)) = candidate {
+        let mut replies = sessions[idx].replies.lock().await;
+        if replies.get(&id).is_some_and(|log| log.is_finished()) {
+            replies.remove(&id);
+        }
+    }
+    let mut replies = session.replies.lock().await;
+    if replies.contains_key(request_id) || (replies.len() >= 4 && !evict_finished_reply(&mut replies)) {
+        return None;
+    }
+    crate::recovery::Replay::new_in(&state.replays).inspect(|log| {
+        replies.insert(request_id.to_owned(), Arc::clone(log));
+    })
+}
+
 async fn resume_response(
     state: &Arc<State>,
     session: &Arc<Session>,
@@ -726,7 +787,10 @@ async fn resume_response(
 ) -> Response {
     let log = session.replies.lock().await.get(target).cloned();
     let Some(log) = log.filter(|log| !log.expired()) else {
-        return rejected(StatusCode::GONE);
+        return match reply.frame(&json!({"success":false,"code":"resume_unavailable"})) {
+            Ok(bytes) => encrypted_response(&reply.nonce_hex, Body::from(bytes)),
+            Err(_) => rejected(StatusCode::BAD_REQUEST),
+        };
     };
     let subscriber = log.attach();
     let nonce = reply.nonce_hex.clone();
@@ -755,7 +819,10 @@ async fn resume_response(
                     }
                     index += 1;
                 }
-                Ok((None, true)) => return,
+                Ok((None, true)) => {
+                    log.mark_delivered();
+                    return;
+                }
                 Ok((None, false)) => tokio::select! {
                     () = cancel.cancelled() => break,
                     () = sender.closed() => break,
@@ -786,7 +853,14 @@ impl futures_util::Stream for CancelStream {
         mut self: std::pin::Pin<&mut Self>,
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        std::pin::Pin::new(&mut self.inner).poll_next(context)
+        let poll = std::pin::Pin::new(&mut self.inner).poll_next(context);
+        if matches!(poll, std::task::Poll::Ready(None))
+            && let Some(log) = &self.replay
+            && log.is_finished()
+        {
+            log.mark_delivered();
+        }
+        poll
     }
 }
 impl Drop for CancelStream {
@@ -1034,8 +1108,11 @@ async fn execute(
                 "choose dimensions or aspect ratio"
             );
             ensure!(
-                !overflow_only || (image_queue && dimensions.is_some() && references.is_empty()),
-                "overflow-only images require the queue, explicit dimensions and no references"
+                !overflow_only
+                    || (image_queue
+                        && (dimensions.is_some() || aspect_ratio.is_some())
+                        && references.is_empty()),
+                "overflow-only images require the queue, explicit dimensions or aspect ratio, and no references"
             );
             let _permit = admit_execution(
                 state,
@@ -1060,13 +1137,7 @@ async fn execute(
                 )
                 .context(RequestPhase::UploadBinding)?;
             let dimensions = if let Some(aspect) = aspect_ratio {
-                ensure!(aspect.len() <= 16, "invalid image aspect ratio");
-                let runtime = session
-                    .client
-                    .image_capabilities(cancellation.clone())
-                    .await
-                    .context(RequestPhase::UpstreamAttestation)?;
-                Some(runtime.dimensions(&aspect).map_err(anyhow::Error::msg)?)
+                Some(resolve_aspect_ratio(session, &aspect, overflow_only, cancellation).await?)
             } else {
                 dimensions
             };
@@ -1153,13 +1224,49 @@ impl std::fmt::Display for RequestPhase {
 }
 impl std::error::Error for RequestPhase {}
 
+async fn resolve_aspect_ratio(
+    session: &Session,
+    aspect: &str,
+    overflow_only: bool,
+    cancellation: &CancellationToken,
+) -> Result<ImageDimensions> {
+    ensure!(aspect.len() <= 16, "invalid image aspect ratio");
+    if let Ok(dims) = axiom_web_gateway_core::inference::ImageRuntimePolicy::default()
+        .generation_dimensions(aspect)
+    {
+        return Ok(dims);
+    }
+    ensure!(!overflow_only, "Unsupported image aspect ratio.");
+    let runtime = session
+        .client
+        .image_capabilities(cancellation.clone())
+        .await
+        .context(RequestPhase::UpstreamAttestation)?;
+    runtime
+        .generation_dimensions(aspect)
+        .map_err(anyhow::Error::msg)
+}
+
 fn request_failure(error: Option<&anyhow::Error>, cancelled: bool) -> Value {
     let secure = error
         .and_then(|e| e.downcast_ref::<axiom_web_gateway_core::secure_client::SecureClientError>());
+    let overflow = error.and_then(|e| e.downcast_ref::<chutes_image::OverflowAccountError>());
+    let code = if cancelled {
+        "CANCELLED"
+    } else if let Some(secure) = secure {
+        secure.code().as_str()
+    } else if let Some(overflow) = overflow {
+        overflow.code.as_str()
+    } else {
+        "REQUEST_FAILED"
+    };
+    let retry_at = secure
+        .and_then(axiom_web_gateway_core::secure_client::SecureClientError::retry_at)
+        .or_else(|| overflow.and_then(|e| e.retry_at));
     json!({
-        "code": if cancelled { "CANCELLED" } else { secure.map_or("REQUEST_FAILED", |e| e.code().as_str()) },
+        "code": code,
         "stage": error.and_then(|e| e.downcast_ref::<RequestPhase>()).map(ToString::to_string),
-        "retry_at": secure.and_then(axiom_web_gateway_core::secure_client::SecureClientError::retry_at),
+        "retry_at": retry_at,
         // This code is emitted by the shared client only after an explicit
         // authenticated provider rejection, clean EOF, and no generation.
         // It does not make generic upstream invalid requests retry-safe.
@@ -1266,10 +1373,8 @@ async fn image_operation(
         return Ok(json!({"overflow_admitted":false}));
     };
     ensure!(
-        image.evidence.state == SecurityState::Verified
-            && image.usage.response_verified
-            && image.usage.settled,
-        "image response authentication or settlement missing"
+        image.evidence.state == SecurityState::Verified && image.usage.response_verified,
+        "image response authentication missing"
     );
     let data = zeroize::Zeroizing::new(std::mem::take(&mut image.data));
     ensure!(
@@ -1320,10 +1425,8 @@ async fn video_operation(
         }
     };
     ensure!(
-        video.evidence.state == SecurityState::Verified
-            && video.usage.response_verified
-            && video.usage.settled,
-        "video response authentication or settlement missing"
+        video.evidence.state == SecurityState::Verified && video.usage.response_verified,
+        "video response authentication missing"
     );
     let data = zeroize::Zeroizing::new(std::mem::take(&mut video.data));
     ensure!(
@@ -1374,8 +1477,23 @@ async fn try_chutes_image(
             client.prepare(request.prompt, size).await
         } => match prepared {
             Ok(value) => value,
-            // No prompt or grant has been sent. Use ordinary AstreaAI admission.
-            Err(_) => return Ok(None),
+            Err(error) => {
+                if error
+                    .downcast_ref::<chutes_image::OverflowAccountError>()
+                    .is_some_and(|e| {
+                        matches!(
+                            e.code,
+                            axiom_web_gateway_core::secure_client::SecureErrorCode::InsufficientCredit
+                                | axiom_web_gateway_core::secure_client::SecureErrorCode::Authentication
+                                | axiom_web_gateway_core::secure_client::SecureErrorCode::TrialCapacity
+                        )
+                    })
+                {
+                    return Err(error);
+                }
+                // No prompt or grant has been sent. Use ordinary AstreaAI admission.
+                return Ok(None);
+            }
         },
     };
     let wire_sha256 = prepared.wire_sha256.clone();
@@ -1924,5 +2042,227 @@ mod failure_tests {
                 .to_string()
                 .contains("Private")
         );
+    }
+
+    #[test]
+    fn overflow_account_errors_emit_typed_codes_and_retry_at() {
+        let credit = anyhow::Error::new(chutes_image::OverflowAccountError {
+            code: SecureErrorCode::InsufficientCredit,
+            retry_at: None,
+        })
+        .context(RequestPhase::UpstreamExchange);
+        let value = request_failure(Some(&credit), false);
+        assert_eq!(value["code"], "INSUFFICIENT_CREDIT");
+        assert_eq!(value["stage"], "upstream_exchange");
+        assert_eq!(value["pre_generation"], false);
+
+        let trial = anyhow::Error::new(chutes_image::OverflowAccountError {
+            code: SecureErrorCode::TrialCapacity,
+            retry_at: Some(1_800_000_555),
+        })
+        .context(RequestPhase::UpstreamExchange);
+        let value = request_failure(Some(&trial), false);
+        assert_eq!(value["code"], "TRIAL_CAPACITY");
+        assert_eq!(value["retry_at"], 1_800_000_555);
+
+        let limited = anyhow::Error::new(chutes_image::OverflowAccountError {
+            code: SecureErrorCode::RateLimited,
+            retry_at: None,
+        });
+        assert_eq!(request_failure(Some(&limited), false)["code"], "RATE_LIMITED");
+    }
+
+    #[tokio::test]
+    async fn standard_aspect_ratios_resolve_to_1536_chutes_eligible_dimensions_without_worker() {
+        let session = Arc::new(Session {
+            id: "01".repeat(32),
+            account: "acct".into(),
+            key: BrowserKey {
+                kty: "EC".into(),
+                crv: "P-256".into(),
+                x: String::new(),
+                y: String::new(),
+            },
+            client: Arc::new(
+                SecureClient::new(
+                    SecureClientConfig::new("https://backend.invalid").unwrap(),
+                    ApiCredential::new("synthetic"),
+                )
+                .unwrap(),
+            ),
+            overflow_authority: None,
+            expires_at: now() + 900,
+            activity: Activity::new(now()),
+            replays: Mutex::new(BTreeMap::new()),
+            requests: Mutex::new(BTreeMap::new()),
+            replies: Mutex::new(BTreeMap::new()),
+        });
+        let policy = axiom_web_gateway_core::inference::ImageRuntimePolicy::default();
+        let mut chutes_eligible_count = 0usize;
+        for ratio in &policy.image.aspect_ratios {
+            let dims = resolve_aspect_ratio(&session, ratio, true, &CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(dims, policy.generation_dimensions(ratio).unwrap());
+            assert!(
+                u64::from(dims.width) * u64::from(dims.height) <= 1536 * 1536,
+                "{ratio} exceeded 1.5K cap: {dims:?}"
+            );
+            let req = ImageGenerationRequest {
+                chat_model_id: "fixture-model",
+                prompt: "A quiet lake",
+                references: &[],
+                dimensions: Some(dims),
+                allow_long_queue: true,
+            };
+            if dims.width <= 2048 && dims.height <= 2048 {
+                assert_eq!(chutes_image::eligible_size(&req), Some(dims), "{ratio}");
+                chutes_eligible_count += 1;
+            } else {
+                assert_eq!(chutes_image::eligible_size(&req), None, "{ratio}");
+            }
+        }
+        assert!(chutes_eligible_count >= 7);
+        assert!(
+            resolve_aspect_ratio(&session, "99:1", true, &CancellationToken::new())
+                .await
+                .is_err()
+        );
+    }
+
+    fn test_config() -> crate::Config {
+        crate::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            public_origin: "https://gateway.invalid".into(),
+            backend_origin: "https://backend.invalid".into(),
+            publisher_key: "11".repeat(32),
+            browser_origins: vec!["https://chat.invalid".into()],
+            max_concurrency: 4,
+            max_sessions: 8,
+            attestation_socket: "/unused".into(),
+            encryption_key_path: "/unused".into(),
+            authorization_key_path: "/unused".into(),
+            verifier: "/unused".into(),
+            chutes_images: None,
+        }
+    }
+
+    fn test_state(identity: Arc<Identity>, replays: Arc<crate::recovery::ReplayPool>) -> Arc<State> {
+        let auth_key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let config = test_config();
+        let collector = crate::attestation::Collector::test_fixture();
+        Arc::new(State {
+            uploads: Mutex::new(crate::uploads::Uploads::default()),
+            config,
+            identity,
+            authorization_key: auth_key,
+            chutes_images: None,
+            shared_direct_config: None,
+            http: reqwest::Client::new(),
+            collector: RwLock::new(collector),
+            sessions: Mutex::new(BTreeMap::new()),
+            active: Mutex::new(BTreeMap::new()),
+            replays,
+            lease: Mutex::new(None),
+            slots: Arc::new(Semaphore::new(4)),
+            proof_slots: Arc::new(Semaphore::new(2)),
+            shutdown: CancellationToken::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn missing_resume_returns_encrypted_resume_unavailable_instead_of_410() {
+        use axum::body::to_bytes;
+        use hpke::{Deserializable as _, Serializable as _, kem::X25519HkdfSha256};
+        use rand::{SeedableRng as _, rngs::StdRng};
+
+        let identity = Arc::new(Identity::generate());
+        let public = <X25519HkdfSha256 as hpke::kem::Kem>::PublicKey::from_bytes(
+            &hex::decode(&identity.public_hex).unwrap(),
+        )
+        .unwrap();
+        let (enc, mut context) = hpke::setup_sender::<
+            hpke::aead::AesGcm256,
+            hpke::kdf::HkdfSha256,
+            X25519HkdfSha256,
+            _,
+        >(
+            &hpke::OpModeS::Base,
+            &public,
+            ehbp::HPKE_REQUEST_INFO,
+            &mut StdRng::from_os_rng(),
+        )
+        .unwrap();
+        let ciphertext = context.seal(b"{}", &[]).unwrap();
+        let mut body = u32::try_from(ciphertext.len())
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        body.extend(ciphertext);
+        let (_, reply) = identity.open(&hex::encode(enc.to_bytes()), &body).unwrap();
+
+        let state = test_state(
+            Arc::clone(&identity),
+            Arc::new(crate::recovery::ReplayPool::new(1, 1024)),
+        );
+        let session = Arc::new(Session {
+            id: "01".repeat(32),
+            account: "acct".into(),
+            key: BrowserKey {
+                kty: "EC".into(),
+                crv: "P-256".into(),
+                x: String::new(),
+                y: String::new(),
+            },
+            client: Arc::new(
+                SecureClient::new(
+                    SecureClientConfig::new("https://backend.invalid").unwrap(),
+                    ApiCredential::new("synthetic"),
+                )
+                .unwrap(),
+            ),
+            overflow_authority: None,
+            expires_at: now() + 900,
+            activity: Activity::new(now()),
+            replays: Mutex::new(BTreeMap::new()),
+            requests: Mutex::new(BTreeMap::new()),
+            replies: Mutex::new(BTreeMap::new()),
+        });
+        let pin = session.activity.pin();
+        let response = resume_response(&state, &session, &"cd".repeat(16), reply, pin).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let nonce_hex = response.headers()["axiom-response-nonce"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let mut secret = [0_u8; 32];
+        context.export(ehbp::EXPORT_LABEL, &mut secret).unwrap();
+        let material = ehbp::derive_response_keys(
+            &secret,
+            &enc.to_bytes(),
+            &hex::decode(&nonce_hex).unwrap(),
+        )
+        .unwrap();
+        let cipher = <aes_gcm::Aes256Gcm as aes_gcm::KeyInit>::new_from_slice(&material.key).unwrap();
+        let encrypted = to_bytes(response.into_body(), 4096).await.unwrap();
+        let nonce = ehbp::compute_nonce(&material.nonce_base, 0);
+        let plaintext = <aes_gcm::Aes256Gcm as aes_gcm::aead::Aead>::decrypt(
+            &cipher,
+            aes_gcm::Nonce::from_slice(&nonce),
+            &encrypted[4..],
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_slice(&plaintext).unwrap();
+        assert_eq!(parsed, json!({"success":false,"code":"resume_unavailable"}));
+
+        // Verify acquire_replay evicts finished/delivered entries when global 1-slot pool is exhausted.
+        let s1 = acquire_replay(&state, &session, std::slice::from_ref(&session), &"01".repeat(16))
+            .await
+            .unwrap();
+        assert!(acquire_replay(&state, &session, std::slice::from_ref(&session), &"02".repeat(16)).await.is_none());
+        s1.append(&json!({"kind":"terminal"})).await.unwrap();
+        s1.mark_delivered();
+        drop(s1);
+        assert!(acquire_replay(&state, &session, std::slice::from_ref(&session), &"02".repeat(16)).await.is_some());
     }
 }

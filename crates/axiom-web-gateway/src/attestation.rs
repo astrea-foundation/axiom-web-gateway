@@ -249,6 +249,13 @@ mod tests {
             work_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         }
     }
+    #[cfg(test)]
+    impl Collector {
+        pub(crate) fn test_fixture() -> Arc<Self> {
+            Arc::new(collector())
+        }
+    }
+
     fn projection(collector: &Collector, evidence_expires_at: u64) -> VerifiedGateway {
         VerifiedGateway {
             encryption_key: collector.encryption_key.clone(),

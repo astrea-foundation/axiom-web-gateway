@@ -107,3 +107,20 @@ test('expiry between heartbeat scheduling and acquisition fails closed without a
   assert.deepEqual(operations, []);
   await session.close();
 });
+
+test('invalidate immediately marks the session unavailable and stops scheduled heartbeats', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let ops = 0;
+  const session = new SessionLifecycle(true, () => true, async op => {
+    if (op === 'heartbeat') ops++;
+    return { alive: true, closed: true };
+  });
+  session.start();
+  session.invalidate();
+  assert.equal(session.available, false);
+  assert.throws(() => session.enter(), GatewaySessionError);
+  t.mock.timers.tick(HEARTBEAT_INTERVAL_MS * 2);
+  await settle();
+  assert.equal(ops, 0);
+  await session.close();
+});

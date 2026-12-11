@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
 import { PROTOCOL, readFrames } from '../src/frames.js';
-import { GatewaySessionError, GatewayRequestError } from '../src/errors.js';
+import { GatewaySessionError, GatewayRequestError, GatewayStreamInterruptedError } from '../src/errors.js';
+import { Identity, deriveResponseKeys, encryptChunk, extractSessionRecoveryToken } from 'ehbp';
 const id = 'a'.repeat(32);
 const line = (sequence: number, kind: string, data: unknown, request_id = id) => JSON.stringify({ protocol: PROTOCOL, request_id, sequence, kind, data }) + '\n';
 const first = line(0, 'text_delta', { text: 'secret', provisional: true });
@@ -51,4 +52,42 @@ test('authenticated session rejection is distinct from TEE failure and cannot em
   assert.equal(seen, false);
   await assert.rejects(readFrames(stream(rejection + terminal), id, () => {}), /Invalid gateway framing/);
   await assert.rejects(readFrames(stream(rejection.slice(0, -1)), id, () => {}), /interrupted/);
+});
+
+test('resume_unavailable maps to STREAM_INTERRUPTED GatewayRequestError without invalidating session', async () => {
+  const unavailable = JSON.stringify({ success: false, code: 'resume_unavailable' }) + '\n';
+  await assert.rejects(
+    readFrames(stream(unavailable), id, () => {}),
+    error => error instanceof GatewayRequestError && error.code === 'STREAM_INTERRUPTED' && !(error instanceof GatewaySessionError),
+  );
+});
+
+test('real ehbp mid-chunk truncation triggers GatewayStreamInterruptedError while AEAD tamper stays fatal', async () => {
+  const identity = await Identity.generate();
+  const { context } = await identity.encryptRequestWithContext(new Request('https://gateway.invalid/v1/rpc', {
+    method: 'POST', body: '{}',
+  }));
+  const token = await extractSessionRecoveryToken(context!);
+  const nonce = new Uint8Array(32).fill(7);
+  const km = await deriveResponseKeys(token.exportedSecret, token.requestEnc, nonce);
+  const frameBytes = new TextEncoder().encode(first);
+  const sealed = await encryptChunk(km, 0, frameBytes);
+  const chunked = new Uint8Array(4 + sealed.length);
+  new DataView(chunked.buffer).setUint32(0, sealed.length, false);
+  chunked.set(sealed, 4);
+
+  const decrypt = async (payload: Uint8Array) => identity.decryptResponseWithContext(
+    new Response(payload, { headers: { 'ehbp-response-nonce': Buffer.from(nonce).toString('hex') } }),
+    context!,
+  );
+
+  // Truncated mid-chunk -> recoverable GatewayStreamInterruptedError.
+  const truncated = await decrypt(chunked.slice(0, -3));
+  await assert.rejects(readFrames(truncated.body!, id, () => {}), error => error instanceof GatewayStreamInterruptedError);
+
+  // Bit-flipped AEAD tag -> non-recoverable DecryptionError.
+  const tampered = new Uint8Array(chunked);
+  tampered[tampered.length - 1] ^= 1;
+  const tamperedResp = await decrypt(tampered);
+  await assert.rejects(readFrames(tamperedResp.body!, id, () => {}), error => !(error instanceof GatewayStreamInterruptedError));
 });

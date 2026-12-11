@@ -118,7 +118,8 @@ test('invalid references, aspect ratios, durations, progress regressions, or non
   for (const bad of [
     fixture(() => {}, 1),
     fixture(r => { r.video.sha256 = '0'.repeat(64); }),
-    fixture(r => { r.video.usage.settled = false; }),
+    fixture(r => { r.video.usage.settled = 'yes'; }),
+    fixture(r => { delete r.video.usage.settled; }),
     fixture(r => { r.video.usage.responseVerified = false; }),
     fixture(r => { r.video.sourceImageIds = ['wrong']; }),
     fixture(() => {}, 0, [{ stage: 'generating', percent: 50 }, { stage: 'generating', percent: 40 }]),
@@ -126,4 +127,9 @@ test('invalid references, aspect ratios, durations, progress regressions, or non
   ]) {
     await assert.rejects(requestVideo(bad.client, { model: 'm', prompt: 'hi', references: [reference('a')] }));
   }
+
+  const { client: unsettledClient } = fixture(r => { r.video.usage.settled = false; });
+  const video = await requestVideo(unsettledClient, { model: 'm', prompt: 'hi', references: [reference('a')] });
+  assert.equal(video.sha256, mp4Digest);
+  assert.equal(video.usage.settled, false);
 });
