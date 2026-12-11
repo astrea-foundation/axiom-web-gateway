@@ -39,8 +39,8 @@ function fixture(change: (result: any) => void = () => {}, offset = 0, progressF
         video: {
           requestId: request,
           mimeType: 'video/mp4',
-          width: payload.aspect_ratio === '16:9' ? 1024 : payload.aspect_ratio === '9:16' ? 576 : 768,
-          height: payload.aspect_ratio === '16:9' ? 576 : payload.aspect_ratio === '9:16' ? 1024 : 768,
+          width: ({ '16:9': 1024, '9:16': 576, '4:3': 896, '3:4': 672, '3:2': 960, '2:3': 640 } as Record<string, number>)[payload.aspect_ratio] ?? 768,
+          height: ({ '16:9': 576, '9:16': 1024, '4:3': 672, '3:4': 896, '3:2': 640, '2:3': 960 } as Record<string, number>)[payload.aspect_ratio] ?? 768,
           frames: 120,
           fps: 24,
           seed: 42,
@@ -85,6 +85,25 @@ test('multi-aspect video request uploads references, forwards aspect ratio & dur
   assert.equal(video.data, mp4Base64);
   assert.equal(events.length, 3);
   assert.equal(events[0]?.queue?.position, 2);
+
+  for (const [aspectRatio, width, height] of [
+    ['4:3', 896, 672],
+    ['3:4', 672, 896],
+    ['3:2', 960, 640],
+    ['2:3', 640, 960],
+  ] as const) {
+    const extra = fixture();
+    const clip = await requestVideo(extra.client, {
+      model: 'near:deepseek',
+      prompt: 'Animate <Picture 1>',
+      references: [reference('img_' + '3'.repeat(32))],
+      aspectRatio,
+      durationSeconds: 5,
+    });
+    assert.equal(extra.getPayload().aspect_ratio, aspectRatio);
+    assert.equal(clip.width, width);
+    assert.equal(clip.height, height);
+  }
 });
 
 test('invalid references, aspect ratios, durations, progress regressions, or non-MP4 bytes are rejected', async () => {
@@ -92,14 +111,15 @@ test('invalid references, aspect ratios, durations, progress regressions, or non
   await assert.rejects(requestVideo(client, { model: 'm', prompt: 'hi', references: [] }));
   await assert.rejects(requestVideo(client, { model: 'm', prompt: 'hi', references: [reference('a'), reference('b'), reference('c')] }));
   await assert.rejects(requestVideo(client, { model: 'm', prompt: 'hi', references: [reference('a')], openingReferenceIndex: 1 }));
-  await assert.rejects(requestVideo(client, { model: 'm', prompt: 'hi', references: [reference('a')], aspectRatio: '4:3' as any }));
+  await assert.rejects(requestVideo(client, { model: 'm', prompt: 'hi', references: [reference('a')], aspectRatio: '21:9' as any }));
   await assert.rejects(requestVideo(client, { model: 'm', prompt: 'hi', references: [reference('a')], durationSeconds: 0 }));
   assert.deepEqual(calls, []);
 
   for (const bad of [
     fixture(() => {}, 1),
     fixture(r => { r.video.sha256 = '0'.repeat(64); }),
-    fixture(r => { r.video.usage.settled = false; }),
+    fixture(r => { r.video.usage.settled = 'yes'; }),
+    fixture(r => { delete r.video.usage.settled; }),
     fixture(r => { r.video.usage.responseVerified = false; }),
     fixture(r => { r.video.sourceImageIds = ['wrong']; }),
     fixture(() => {}, 0, [{ stage: 'generating', percent: 50 }, { stage: 'generating', percent: 40 }]),
@@ -107,4 +127,9 @@ test('invalid references, aspect ratios, durations, progress regressions, or non
   ]) {
     await assert.rejects(requestVideo(bad.client, { model: 'm', prompt: 'hi', references: [reference('a')] }));
   }
+
+  const { client: unsettledClient } = fixture(r => { r.video.usage.settled = false; });
+  const video = await requestVideo(unsettledClient, { model: 'm', prompt: 'hi', references: [reference('a')] });
+  assert.equal(video.sha256, mp4Digest);
+  assert.equal(video.usage.settled, false);
 });

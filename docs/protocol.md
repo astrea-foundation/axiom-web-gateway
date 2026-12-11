@@ -188,9 +188,9 @@ try {
 await gateway.close();
 ```
 
-Serve the SDK, module worker, matching Go runtime and WASM as one reviewed bundle.
-No attester-supplied executable is loaded. Extensions can provide packaged bytes
-through `verifierWasm` and their own authenticated grant callback. Website code
+Serve the SDK and its module worker (which bundles the pinned offline
+`@tinfoilsh/verifier` package) as one reviewed bundle. No attester-supplied
+executable or Go WASM binary is loaded. Website code
 integrity, search-query privacy and original-file capability checks remain
 separate responsibilities.
 
@@ -213,7 +213,7 @@ use that worker's signed default, currently 2048 by 2048 for AstreaAI.
 
 Video requests (`op: "video"`) require one or two sealed image uploads bound to
 the same account, session, target request and model (with optional
-`opening_reference_index`, `aspect_ratio` in `"1:1" | "16:9" | "9:16"`, and
+`opening_reference_index`, `aspect_ratio` in `"1:1" | "16:9" | "9:16" | "4:3" | "3:4" | "3:2" | "2:3"`, and
 `duration_seconds`), stream bounded `video_progress` (including optional `queue`
 position and wait estimate while queued) and `video_chunk` frames, and receive a
 dedicated response budget covering the base64 expansion of 40 MiB plus 1 MiB of

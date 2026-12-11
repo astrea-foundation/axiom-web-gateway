@@ -23,8 +23,10 @@ credentials or messages.
 The pinned official Tinfoil Go verifier authenticates v3 evidence, nonce/report
 binding, boot keys, Intel collateral/revocation/strict UpToDate status, Tinfoil
 platform endorsements, workload measurement, Sigstore release identity and
-freshness witnesses. The same wrapper runs in native gateway/backend executables
-and in packaged browser WASM. Axiom's pinned publisher signs the measured release
+freshness witnesses in the native gateway/backend executables, while the browser
+SDK runs the official offline TypeScript/WebCrypto verifier (`@tinfoilsh/verifier`)
+with identical Axiom policy and strict SNP/TDX hardware checks inside a module
+worker (eliminating the ~36.6 MiB Go WASM download). Axiom's pinned publisher signs the measured release
 artifact's mapping to source revision, dependency locks, image digest and origin.
 This config publisher identifies the release workflow; it is not a per-commit
 allowlist or user approval requirement. Exact measured artifacts and cryptographic

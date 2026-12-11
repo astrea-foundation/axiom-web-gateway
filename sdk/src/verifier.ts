@@ -13,7 +13,7 @@ export async function prepareGatewayVerifier(bytes?: BufferSource): Promise<void
   return preparation;
 }
 
-/** Verify off the UI thread. Node tests use the identical packaged WASM directly. */
+/** Verify off the UI thread. Node tests use the identical packaged verifier directly. */
 export async function verifyGateway(evidence: unknown, context: unknown, bytes?: BufferSource): Promise<string> {
   const input = JSON.stringify({ evidence, context });
   if (new TextEncoder().encode(input).length > 8 * 1024 * 1024) throw new Error('gateway attestation failed');

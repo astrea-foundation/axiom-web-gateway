@@ -1,9 +1,25 @@
 export type SessionErrorCode = 'session_capacity' | 'session_rejected' | 'session_expired' | 'session_closed';
 
+export interface GatewayStreamInterruptedOptions extends ErrorOptions {
+  reachedServer?: boolean;
+}
+
 /** Only transport interruption permits reattaching to an existing execution.
  * Authentication, request binding, order and digest failures stay terminal. */
 export class GatewayStreamInterruptedError extends Error {
-  constructor(options?: ErrorOptions) { super('Gateway stream was interrupted', options); this.name = 'GatewayStreamInterruptedError'; }
+  readonly reachedServer: boolean;
+  constructor(options?: GatewayStreamInterruptedOptions) {
+    super('Gateway stream was interrupted', options);
+    this.name = 'GatewayStreamInterruptedError';
+    this.reachedServer = options?.reachedServer ?? true;
+  }
+}
+
+export class GatewayBadRequestError extends Error {
+  constructor(options?: ErrorOptions) {
+    super('Authenticated gateway response required', options);
+    this.name = 'GatewayBadRequestError';
+  }
 }
 
 /** Only bounded operational codes from an authenticated gateway response. */
@@ -31,23 +47,56 @@ export class GatewayRestartedError extends GatewaySessionError {
   }
 }
 
+/** Emitted when a resumed durable job finished and its in-enclave media buffer
+ * has already been evicted, leaving the authenticated drop-box artifact ready. */
+export class GatewayDurableResultReadyError extends Error {
+  constructor(readonly jobId: string) {
+    super('Durable job completed in cloud drop-box');
+    this.name = 'GatewayDurableResultReadyError';
+  }
+}
+
 export function sessionRejection(code: unknown): GatewaySessionError {
   return new GatewaySessionError(code === 'session_capacity' || code === 'session_expired' || code === 'session_closed' ? code : 'session_rejected');
 }
 
 const requestStages = new Set(['request_validation','model_catalog','model_selection','trust_policy','upstream_attestation','upstream_exchange','upload_binding','capacity']);
-const requestCodes = new Set(['REQUEST_FAILED','CONFIGURATION_ERROR','AUTHENTICATION_FAILED','INSUFFICIENT_CREDIT','RATE_LIMITED','TRIAL_CAPACITY','MODEL_UNAVAILABLE','CAPABILITY_MISMATCH','ATTESTATION_UNAVAILABLE','ATTESTATION_REJECTED','ATTESTATION_EXPIRED','ATTESTATION_KEY_CHANGED','PROTOCOL_UNSUPPORTED','SESSION_NOT_ACCEPTED','RECEIPT_UNAVAILABLE','CONTEXT_LENGTH_EXCEEDED','INVALID_REQUEST','INVALID_RESPONSE','CANCELLED','TRANSIENT_FAILURE','STREAM_TIMEOUT','STREAM_INTERRUPTED','RESPONSE_TOO_LARGE','PROVIDER_DISCONNECTED']);
+const requestCodes = new Set(['REQUEST_FAILED','CONFIGURATION_ERROR','AUTHENTICATION_FAILED','INSUFFICIENT_CREDIT','RATE_LIMITED','TRIAL_CAPACITY','FREE_DAILY_IMAGE_LIMIT','FREE_DAILY_VIDEO_LIMIT','FREE_CONCURRENT_CHAT_LIMIT','FREE_CONCURRENT_IMAGE_LIMIT','FREE_CONCURRENT_VIDEO_LIMIT','MODEL_UNAVAILABLE','CAPABILITY_MISMATCH','ATTESTATION_UNAVAILABLE','ATTESTATION_REJECTED','ATTESTATION_EXPIRED','ATTESTATION_KEY_CHANGED','PROTOCOL_UNSUPPORTED','SESSION_NOT_ACCEPTED','RECEIPT_UNAVAILABLE','CONTEXT_LENGTH_EXCEEDED','INVALID_REQUEST','INVALID_RESPONSE','CANCELLED','TRANSIENT_FAILURE','STREAM_TIMEOUT','STREAM_INTERRUPTED','RESPONSE_TOO_LARGE','PROVIDER_DISCONNECTED']);
+const freeLimitMessage = (code: string, retryAt?: number): string | null => {
+  const validReset = retryAt && Number.isFinite(new Date(retryAt * 1000).getTime())
+    ? new Date(retryAt * 1000).toLocaleString()
+    : null;
+  switch (code) {
+    case 'FREE_DAILY_IMAGE_LIMIT':
+      return validReset
+        ? `Free plan daily limit reached: up to 30 images per 24 hours. Upgrade your plan to continue, or check back at ${validReset}.`
+        : 'Free plan daily limit reached: up to 30 images per 24 hours. Upgrade your plan to continue.';
+    case 'FREE_DAILY_VIDEO_LIMIT':
+      return validReset
+        ? `Free plan daily limit reached: up to 10 videos per 24 hours. Upgrade your plan to continue, or check back at ${validReset}.`
+        : 'Free plan daily limit reached: up to 10 videos per 24 hours. Upgrade your plan to continue.';
+    case 'FREE_CONCURRENT_CHAT_LIMIT':
+      return 'Free plan concurrency limit reached: up to 2 concurrent chats at a time. Wait for a chat to finish or upgrade your plan.';
+    case 'FREE_CONCURRENT_IMAGE_LIMIT':
+      return 'Free plan concurrency limit reached: up to 2 concurrent image generations at a time. Wait for one to finish or upgrade your plan.';
+    case 'FREE_CONCURRENT_VIDEO_LIMIT':
+      return 'Free plan concurrency limit reached: up to 1 concurrent video generation at a time. Wait for it to finish or upgrade your plan.';
+    default:
+      return null;
+  }
+};
 /** Operational metadata authenticated to this request; never provider error text. */
 export class GatewayRequestError extends Error {
   constructor(readonly code: string, readonly stage?: string, readonly retryAt?: number, readonly preGeneration = false) {
-    super(code === 'RATE_LIMITED' ? 'The provider is busy. Try again shortly.'
+    const limitDetail = freeLimitMessage(code, retryAt);
+    super(limitDetail ?? (code === 'RATE_LIMITED' ? 'The provider is busy. Try again shortly.'
       : code === 'INSUFFICIENT_CREDIT' ? 'Insufficient balance. Top up your Axiom balance to continue.'
       : code === 'TRIAL_CAPACITY' ? (retryAt && Number.isFinite(new Date(retryAt * 1000).getTime())
         ? `Free trials are currently at capacity. Check back at ${new Date(retryAt * 1000).toLocaleString()}.`
         : 'Free trials are currently at capacity. Please try again later.')
       : code === 'PROVIDER_DISCONNECTED' || code === 'STREAM_INTERRUPTED' ? 'The connection was interrupted and the reply couldn’t finish. Your conversation is saved.'
       : code === 'STREAM_TIMEOUT' ? 'The model stopped responding. Your conversation is saved.'
-      : stage ? `Gateway request failed during ${stage} (${code})` : 'Gateway completion failed');
+      : stage ? `Gateway request failed during ${stage} (${code})` : 'Gateway completion failed'));
     this.name = 'GatewayRequestError';
   }
 }

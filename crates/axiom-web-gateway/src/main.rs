@@ -1,5 +1,6 @@
 mod attestation;
 mod chutes_image;
+mod durable;
 mod lifecycle;
 mod recovery;
 mod service;
@@ -234,6 +235,8 @@ async fn run() -> Result<()> {
         sessions: Mutex::new(BTreeMap::new()),
         active: Mutex::new(BTreeMap::new()),
         uploads: Mutex::new(uploads::Uploads::default()),
+        replays: Arc::new(recovery::ReplayPool::default()),
+        media_jobs: Mutex::new(durable::MediaJobRegistry::default()),
         lease: Mutex::new(None),
         shutdown: shutdown.clone(),
     });
@@ -245,6 +248,7 @@ async fn run() -> Result<()> {
         loop {
             tokio::select! { () = upload_state.shutdown.cancelled() => break, () = tokio::time::sleep(Duration::from_secs(10)) => {} }
             upload_state.uploads.lock().await.prune(now());
+            upload_state.media_jobs.lock().await.prune();
             service::prune_sessions(&upload_state).await;
         }
     });

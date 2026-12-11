@@ -3,22 +3,113 @@
 use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::sync::{
-    Arc, Mutex as SyncMutex, OnceLock,
-    atomic::{AtomicU64, Ordering},
+    Arc, Mutex as SyncMutex,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use zeroize::Zeroizing;
 
+pub const MAX_SLOTS: usize = 128;
+pub const MAX_GLOBAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const GRACE: std::time::Duration = std::time::Duration::from_secs(30);
-static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+const DELIVERED_GRACE_SECONDS: u64 = 5;
 
-#[derive(Default)]
+pub struct ReplayPool {
+    slots: Arc<Semaphore>,
+    global_bytes: AtomicUsize,
+    max_global_bytes: usize,
+}
+
+impl Default for ReplayPool {
+    fn default() -> Self {
+        Self::new(MAX_SLOTS, MAX_GLOBAL_BYTES)
+    }
+}
+
+impl ReplayPool {
+    pub fn new(slots: usize, max_global_bytes: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(slots)),
+            global_bytes: AtomicUsize::new(0),
+            max_global_bytes,
+        }
+    }
+
+    fn try_reserve_bytes(&self, len: usize) -> bool {
+        let mut current = self.global_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current
+                .checked_add(len)
+                .filter(|&next| next <= self.max_global_bytes)
+            else {
+                return false;
+            };
+            match self.global_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn release_bytes(&self, len: usize) {
+        if len > 0 {
+            self.global_bytes.fetch_sub(len, Ordering::AcqRel);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn global_bytes(&self) -> usize {
+        self.global_bytes.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn available_slots(&self) -> usize {
+        self.slots.available_permits()
+    }
+}
+
+#[cfg(test)]
+fn default_pool() -> &'static Arc<ReplayPool> {
+    static DEFAULT_POOL: std::sync::OnceLock<Arc<ReplayPool>> = std::sync::OnceLock::new();
+    DEFAULT_POOL.get_or_init(|| Arc::new(ReplayPool::default()))
+}
+
 struct Frames {
+    pool: Arc<ReplayPool>,
     values: Vec<Zeroizing<Vec<u8>>>,
     bytes: usize,
     finished: bool,
     unavailable: bool,
+}
+
+impl Frames {
+    fn new(pool: Arc<ReplayPool>) -> Self {
+        Self {
+            pool,
+            values: Vec::new(),
+            bytes: 0,
+            finished: false,
+            unavailable: false,
+        }
+    }
+
+    fn clear_frames(&mut self) {
+        self.values.clear();
+        self.pool.release_bytes(self.bytes);
+        self.bytes = 0;
+    }
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        self.clear_frames();
+    }
 }
 
 pub struct Replay {
@@ -26,26 +117,47 @@ pub struct Replay {
     pub changed: Notify,
     subscribers: SyncMutex<(usize, Option<tokio::time::Instant>)>,
     expires: AtomicU64,
+    finished: AtomicBool,
+    delivered: AtomicBool,
     _capacity: OwnedSemaphorePermit,
 }
 
 impl Replay {
+    #[cfg(test)]
     pub fn new() -> Option<Arc<Self>> {
-        let capacity = SLOTS
-            .get_or_init(|| Arc::new(Semaphore::new(16)))
-            .clone()
-            .try_acquire_owned()
-            .ok()?;
+        Self::new_in(default_pool())
+    }
+
+    pub fn new_in(pool: &Arc<ReplayPool>) -> Option<Arc<Self>> {
+        let capacity = pool.slots.clone().try_acquire_owned().ok()?;
         Some(Arc::new(Self {
-            frames: Mutex::new(Frames::default()),
+            frames: Mutex::new(Frames::new(Arc::clone(pool))),
             changed: Notify::new(),
             subscribers: SyncMutex::new((1, None)),
             expires: AtomicU64::new(crate::now() + 660),
+            finished: AtomicBool::new(false),
+            delivered: AtomicBool::new(false),
             _capacity: capacity,
         }))
     }
     pub fn expired(&self) -> bool {
         self.expires.load(Ordering::SeqCst) <= crate::now()
+    }
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+    pub fn is_delivered(&self) -> bool {
+        self.delivered.load(Ordering::Acquire)
+    }
+    pub fn expires_at(&self) -> u64 {
+        self.expires.load(Ordering::Acquire)
+    }
+    pub fn mark_delivered(&self) {
+        self.delivered.store(true, Ordering::Release);
+        if self.is_finished() {
+            self.expires
+                .fetch_min(crate::now() + DELIVERED_GRACE_SECONDS, Ordering::AcqRel);
+        }
     }
     pub fn attach(self: &Arc<Self>) -> Subscriber {
         {
@@ -69,19 +181,31 @@ impl Replay {
     pub async fn append(&self, frame: &Value) -> Result<()> {
         let bytes = Zeroizing::new(serde_json::to_vec(frame)?);
         let mut state = self.frames.lock().await;
-        if state.bytes.saturating_add(bytes.len()) > MAX_BYTES {
+        let len = bytes.len();
+        if state.bytes.saturating_add(len) > MAX_BYTES {
             // Large replies continue normally without a replay buffer.
             state.unavailable = true;
-            state.values.clear();
-            state.bytes = 0;
+            state.clear_frames();
         }
         if !state.unavailable {
-            state.bytes += bytes.len();
-            state.values.push(bytes);
+            if state.pool.try_reserve_bytes(len) {
+                state.bytes += len;
+                state.values.push(bytes);
+            } else {
+                state.unavailable = true;
+                state.clear_frames();
+            }
         }
         if frame["kind"] == "terminal" {
             state.finished = true;
-            self.expires.store(crate::now() + 60, Ordering::SeqCst);
+            self.finished.store(true, Ordering::Release);
+            let grace = if self.delivered.load(Ordering::Acquire) {
+                DELIVERED_GRACE_SECONDS
+            } else {
+                60
+            };
+            self.expires
+                .fetch_min(crate::now() + grace, Ordering::AcqRel);
         }
         drop(state);
         self.changed.notify_waiters();
@@ -189,6 +313,48 @@ mod tests {
             .await
             .unwrap();
         assert!(log.frame(0).await.is_err());
-        assert_eq!(log.frames.lock().await.values, Vec::new());
+        assert_eq!(
+            log.frames.lock().await.values,
+            Vec::<Zeroizing<Vec<u8>>>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_pool_scales_to_128_enforces_global_bytes_and_reclaims_delivered_grace() {
+        let pool = Arc::new(ReplayPool::default());
+        assert_eq!(pool.available_slots(), 128);
+        let mut active = Vec::new();
+        for _ in 0..128 {
+            active.push(Replay::new_in(&pool).unwrap());
+        }
+        assert!(Replay::new_in(&pool).is_none());
+        active.pop();
+        assert!(Replay::new_in(&pool).is_some());
+        drop(active);
+        assert_eq!(pool.available_slots(), 128);
+
+        let small_pool = Arc::new(ReplayPool::new(4, 200));
+        let log = Replay::new_in(&small_pool).unwrap();
+        let frame = serde_json::json!({"kind":"text_delta","data":{"text":"within-cap"}});
+        log.append(&frame).await.unwrap();
+        assert!(small_pool.global_bytes() > 0 && small_pool.global_bytes() <= 200);
+        // Oversized append pushing past global byte cap clears the buffer and frees bytes.
+        log.append(&serde_json::json!({"kind":"text_delta","data":{"text":"x".repeat(250)}}))
+            .await
+            .unwrap();
+        assert!(log.frame(0).await.is_err());
+        assert_eq!(small_pool.global_bytes(), 0);
+        drop(log);
+        assert_eq!(small_pool.global_bytes(), 0);
+
+        let log = Replay::new_in(&pool).unwrap();
+        log.append(&serde_json::json!({"kind":"terminal","sequence":0}))
+            .await
+            .unwrap();
+        assert!(log.is_finished() && !log.is_delivered());
+        let undelivered_expiry = log.expires_at();
+        log.mark_delivered();
+        assert!(log.is_delivered());
+        assert!(log.expires_at() < undelivered_expiry || log.expires_at() <= crate::now() + 5);
     }
 }
