@@ -141,3 +141,21 @@ test('caller abort wins over an already buffered authenticated failure or succes
     assert.equal(released, 1);
   }
 });
+
+test('free tier limit failure codes preserve typed code and optional retry timestamp without leaking diagnostics', () => {
+  const retryAt = 1_791_849_600;
+  for (const [code, fragment] of [
+    ['FREE_DAILY_IMAGE_LIMIT', 'up to 30 images per 24 hours'],
+    ['FREE_DAILY_VIDEO_LIMIT', 'up to 10 videos per 24 hours'],
+    ['FREE_CONCURRENT_CHAT_LIMIT', 'up to 2 concurrent chats'],
+    ['FREE_CONCURRENT_IMAGE_LIMIT', 'up to 2 concurrent image generations'],
+    ['FREE_CONCURRENT_VIDEO_LIMIT', 'up to 1 concurrent video generation'],
+  ] as const) {
+    const err = requestFailure({ code, stage: 'capacity', retry_at: retryAt, message: 'private upstream secret' });
+    assert.equal(err.code, code);
+    assert.equal(err.stage, 'capacity');
+    assert.equal(err.retryAt, retryAt);
+    assert.equal(err.message.includes(fragment), true);
+    assert.equal(err.message.includes('private'), false);
+  }
+});

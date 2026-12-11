@@ -248,6 +248,56 @@ fn admit_session(
     Ok(())
 }
 
+#[derive(Debug)]
+struct FreeTierLimitRejection {
+    code: &'static str,
+    retry_at: Option<i64>,
+}
+
+impl std::fmt::Display for FreeTierLimitRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("free tier limit reached")
+    }
+}
+
+impl std::error::Error for FreeTierLimitRejection {}
+
+fn free_tier_limit_from_wire(body: &[u8]) -> Option<FreeTierLimitRejection> {
+    let parsed = serde_json::from_slice::<Value>(body).ok()?;
+    let detail = parsed.get("detail")?;
+    let code = match detail.get("code").and_then(Value::as_str)? {
+        "free_daily_image_limit" => "FREE_DAILY_IMAGE_LIMIT",
+        "free_daily_video_limit" => "FREE_DAILY_VIDEO_LIMIT",
+        "free_concurrent_chat_limit" => "FREE_CONCURRENT_CHAT_LIMIT",
+        "free_concurrent_image_limit" => "FREE_CONCURRENT_IMAGE_LIMIT",
+        "free_concurrent_video_limit" => "FREE_CONCURRENT_VIDEO_LIMIT",
+        _ => return None,
+    };
+    let retry_at = detail
+        .get("retry_at_unix_seconds")
+        .and_then(Value::as_i64)
+        .filter(|at| (1..=253_402_300_799).contains(at));
+    Some(FreeTierLimitRejection { code, retry_at })
+}
+
+async fn parse_overflow_response(mut response: reqwest::Response) -> Result<Value> {
+    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > 4096usize.saturating_sub(bytes.len()) {
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if let Some(limit) = free_tier_limit_from_wire(&bytes) {
+            return Err(anyhow::Error::new(limit).context(RequestPhase::Capacity));
+        }
+        anyhow::bail!("upstream overflow request rate limited");
+    }
+    serde_json::from_slice(&chutes_image::bounded(response, 4096).await?)
+        .context("invalid image overflow authorization response")
+}
+
 impl State {
     pub async fn lease(&self) -> Result<Zeroizing<String>> {
         let mut lease = self.lease.lock().await;
@@ -352,8 +402,7 @@ impl State {
             .json(&document)
             .send()
             .await?;
-        serde_json::from_slice(&chutes_image::bounded(response, 4096).await?)
-            .context("invalid image overflow authorization response")
+        parse_overflow_response(response).await
     }
 }
 
@@ -1156,10 +1205,21 @@ impl std::error::Error for RequestPhase {}
 fn request_failure(error: Option<&anyhow::Error>, cancelled: bool) -> Value {
     let secure = error
         .and_then(|e| e.downcast_ref::<axiom_web_gateway_core::secure_client::SecureClientError>());
+    let limit = error.and_then(|e| e.downcast_ref::<FreeTierLimitRejection>());
+    let code = if cancelled {
+        "CANCELLED"
+    } else if let Some(limit) = limit {
+        limit.code
+    } else {
+        secure.map_or("REQUEST_FAILED", |e| e.code().as_str())
+    };
+    let retry_at = limit
+        .and_then(|item| item.retry_at)
+        .or_else(|| secure.and_then(axiom_web_gateway_core::secure_client::SecureClientError::retry_at));
     json!({
-        "code": if cancelled { "CANCELLED" } else { secure.map_or("REQUEST_FAILED", |e| e.code().as_str()) },
+        "code": code,
         "stage": error.and_then(|e| e.downcast_ref::<RequestPhase>()).map(ToString::to_string),
-        "retry_at": secure.and_then(axiom_web_gateway_core::secure_client::SecureClientError::retry_at),
+        "retry_at": retry_at,
         // This code is emitted by the shared client only after an explicit
         // authenticated provider rejection, clean EOF, and no generation.
         // It does not make generic upstream invalid requests retry-safe.
@@ -1924,5 +1984,29 @@ mod failure_tests {
                 .to_string()
                 .contains("Private")
         );
+    }
+
+    #[test]
+    fn free_tier_limit_wire_codes_map_safely_in_overflow_and_request_failure() {
+        for (wire, expected) in [
+            ("free_daily_image_limit", "FREE_DAILY_IMAGE_LIMIT"),
+            ("free_daily_video_limit", "FREE_DAILY_VIDEO_LIMIT"),
+            ("free_concurrent_chat_limit", "FREE_CONCURRENT_CHAT_LIMIT"),
+            ("free_concurrent_image_limit", "FREE_CONCURRENT_IMAGE_LIMIT"),
+            ("free_concurrent_video_limit", "FREE_CONCURRENT_VIDEO_LIMIT"),
+        ] {
+            let body = format!(
+                r#"{{"detail":{{"code":"{wire}","message":"private diagnostic","retry_at_unix_seconds":1791849600}}}}"#
+            );
+            let parsed = free_tier_limit_from_wire(body.as_bytes()).unwrap();
+            let err = anyhow::Error::new(parsed).context(RequestPhase::Capacity);
+            let failure = request_failure(Some(&err), false);
+            assert_eq!(failure["code"], expected);
+            assert_eq!(failure["stage"], "capacity");
+            assert_eq!(failure["retry_at"], 1_791_849_600);
+            assert_eq!(failure["pre_generation"], false);
+            assert!(!failure.to_string().contains("private"));
+        }
+        assert!(free_tier_limit_from_wire(br#"{"detail":{"code":"other"}}"#).is_none());
     }
 }
