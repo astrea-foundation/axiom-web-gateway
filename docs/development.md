@@ -103,6 +103,18 @@ gateway completion. Account authorization and backend billing admission remain
 independent. The gateway's shared inference/openai-compat/secure-client revisions
 must advance together to the tested remotely published Desktop commit.
 
+The shared Direct media provider prepares references on the model grid once,
+uses the chosen H3 frame area, and uses lossless WebP for small palettes when
+WebP is negotiated. Video `opening_reference_index` remains optional and
+zero-based. Omission leaves all references equal. A guide does not change
+reference order, preset dimensions or pricing.
+
+Queue heads can request a bounded wait and recheck capacity after notification.
+Explicit stops from live sessions and durable status reports drive the same
+bounded provider cleanup so the client can send controller cancellation.
+A subscriber disconnect alone does not cancel a durable job. Transport errors
+request release of unclaimed media holds on compatible controllers.
+
 The current pin also prepares lossy WebP vision copies with a useful quality
 floor, bounds account-local variant caches, and budgets NEAR's encrypted provider
 request at 10 MiB. When the relay lease advertises `relay_request_wire_versions:

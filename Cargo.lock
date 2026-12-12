@@ -234,7 +234,7 @@ dependencies = [
 [[package]]
 name = "axiom-inference"
 version = "0.1.0"
-source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=2301f1e9e9d5b49ed48fcedbf5b8849f76c54fc7#2301f1e9e9d5b49ed48fcedbf5b8849f76c54fc7"
+source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=f4b9b340fbd65c984cc8ba997ed1f63e4db0f691#f4b9b340fbd65c984cc8ba997ed1f63e4db0f691"
 dependencies = [
  "base64 0.22.1",
  "schemars",
@@ -245,7 +245,7 @@ dependencies = [
 [[package]]
 name = "axiom-openai-compat"
 version = "0.1.0"
-source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=2301f1e9e9d5b49ed48fcedbf5b8849f76c54fc7#2301f1e9e9d5b49ed48fcedbf5b8849f76c54fc7"
+source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=f4b9b340fbd65c984cc8ba997ed1f63e4db0f691#f4b9b340fbd65c984cc8ba997ed1f63e4db0f691"
 dependencies = [
  "axiom-inference",
  "serde",
@@ -256,7 +256,7 @@ dependencies = [
 [[package]]
 name = "axiom-pool-client"
 version = "0.1.0"
-source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=2301f1e9e9d5b49ed48fcedbf5b8849f76c54fc7#2301f1e9e9d5b49ed48fcedbf5b8849f76c54fc7"
+source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=f4b9b340fbd65c984cc8ba997ed1f63e4db0f691#f4b9b340fbd65c984cc8ba997ed1f63e4db0f691"
 dependencies = [
  "anyhow",
  "axiom-pool-protocol",
@@ -279,7 +279,7 @@ dependencies = [
 [[package]]
 name = "axiom-pool-protocol"
 version = "0.1.0"
-source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=2301f1e9e9d5b49ed48fcedbf5b8849f76c54fc7#2301f1e9e9d5b49ed48fcedbf5b8849f76c54fc7"
+source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=f4b9b340fbd65c984cc8ba997ed1f63e4db0f691#f4b9b340fbd65c984cc8ba997ed1f63e4db0f691"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -303,7 +303,7 @@ dependencies = [
 [[package]]
 name = "axiom-secure-client"
 version = "0.1.0"
-source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=2301f1e9e9d5b49ed48fcedbf5b8849f76c54fc7#2301f1e9e9d5b49ed48fcedbf5b8849f76c54fc7"
+source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=f4b9b340fbd65c984cc8ba997ed1f63e4db0f691#f4b9b340fbd65c984cc8ba997ed1f63e4db0f691"
 dependencies = [
  "anyhow",
  "async-trait",
