@@ -1,10 +1,11 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import type { GatewayClient } from './index.js';
-import { validateDurableDelivery, type DurableDelivery } from './video.js';
+import { validateDurableDelivery, validQueueEstimate, type DurableDelivery, type VideoQueueEstimate } from './video.js';
 import { GatewayDurableResultReadyError, GatewayMediaPreparationError } from './errors.js';
 
 export interface ImageReference { id: string; bytes: Uint8Array; mimeType: 'image/png' | 'image/jpeg'; name?: string }
-export interface ImageProgress { stage: 'queued' | 'generating' | 'finishing'; percent: number }
+export type ImageQueueEstimate = VideoQueueEstimate;
+export interface ImageProgress { stage: 'queued' | 'generating' | 'finishing'; percent: number; queue?: ImageQueueEstimate }
 export interface GatewayImage {
   request_id: string; data: string; mime_type: 'image/png' | 'image/jpeg';
   width: number; height: number; sha256: string; source_image_ids: string[];
@@ -20,6 +21,20 @@ export interface ImageOptions {
 const hex = (value: Uint8Array) => Array.from(value,b=>b.toString(16).padStart(2,'0')).join('');
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_DATA = 4 * Math.ceil(MAX_IMAGE_BYTES / 3);
+const IMAGE_STAGES = ['queued', 'generating', 'finishing'] as const;
+
+function validImageProgress(next: ImageProgress, previous?: ImageProgress): boolean {
+  if (!next || typeof next !== 'object') return false;
+  const stageIndex = IMAGE_STAGES.indexOf(next.stage);
+  if (stageIndex < 0 || !Number.isInteger(next.percent) || next.percent < 0 || next.percent > 99) return false;
+  if (next.stage === 'queued' && next.percent !== 0) return false;
+  if (next.stage === 'finishing' && next.percent !== 99) return false;
+  if (previous && (stageIndex < IMAGE_STAGES.indexOf(previous.stage) || next.percent < previous.percent)) return false;
+  if (next.queue !== undefined) {
+    if (next.stage !== 'queued' || !validQueueEstimate(next.queue)) return false;
+  }
+  return true;
+}
 
 export function validateImagePayload(
   rawValue: unknown,
@@ -102,9 +117,7 @@ export async function requestImage(client: GatewayClient, options: ImageOptions,
         chunks.push(chunk.data); length += chunk.data.length;
       } else if (frame.kind === 'image_progress') {
         const next = frame.data as ImageProgress;
-        const stages = ['queued','generating','finishing'];
-        if (!stages.includes(next.stage) || !Number.isInteger(next.percent) || next.percent<0 || next.percent>99 ||
-            previous && (stages.indexOf(next.stage)<stages.indexOf(previous.stage) || next.percent<previous.percent)) throw new Error('Invalid image progress');
+        if (!validImageProgress(next, previous)) throw new Error('Invalid image progress');
         previous = next; progress?.(next);
       }
     }, {

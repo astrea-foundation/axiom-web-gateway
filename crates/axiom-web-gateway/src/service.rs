@@ -1559,6 +1559,55 @@ async fn prepare_image_media(
     })
 }
 
+fn durable_progress_payload(value: &Value) -> Value {
+    let Some(obj) = value.as_object() else {
+        return value.clone();
+    };
+    let mut out = serde_json::Map::new();
+    for (key, field) in obj {
+        if !matches!(key.as_str(), "queue" | "eta_seconds" | "queue_position") {
+            out.insert(key.clone(), field.clone());
+        }
+    }
+    if obj.get("stage").and_then(Value::as_str) == Some("queued")
+        && let Some(queue) = obj.get("queue").and_then(Value::as_object)
+    {
+        let position = queue
+            .get("position")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0);
+        let eta = queue
+            .get("estimatedWaitSeconds")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0);
+        let mut clean_queue = serde_json::Map::new();
+        if let Some(pos) = position {
+            clean_queue.insert("position".into(), json!(pos));
+            out.insert("queue_position".into(), json!(pos));
+        }
+        if let Some(seconds) = eta {
+            clean_queue.insert("estimatedWaitSeconds".into(), json!(seconds));
+            out.insert("eta_seconds".into(), json!(seconds));
+        }
+        if !clean_queue.is_empty() {
+            out.insert("queue".into(), Value::Object(clean_queue));
+        }
+    }
+    Value::Object(out)
+}
+
+fn should_report_durable_progress(
+    last_stage: Option<&str>,
+    last_eta: Option<u64>,
+    next_stage: Option<&str>,
+    next_eta: Option<u64>,
+    elapsed: Duration,
+) -> bool {
+    next_stage != last_stage
+        || next_eta.is_some() != last_eta.is_some()
+        || elapsed >= Duration::from_secs(2)
+}
+
 async fn drive_media_future<T, P, Fut>(
     state: &Arc<State>,
     session: &Session,
@@ -1591,6 +1640,7 @@ where
         .checked_sub(Duration::from_secs(5))
         .unwrap_or_else(std::time::Instant::now);
     let mut last_stage: Option<String> = None;
+    let mut last_eta: Option<u64> = None;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await;
@@ -1607,18 +1657,27 @@ where
             Some(progress) = receiver.recv() => {
                 let value = serde_json::to_value(progress)?;
                 job.set_progress(value.clone());
-                let progress_stage = value["stage"].as_str().map(str::to_owned);
+                let durable_value = durable_progress_payload(&value);
+                let progress_stage = durable_value["stage"].as_str().map(str::to_owned);
+                let progress_eta = durable_value["eta_seconds"].as_u64();
                 if let Some(del) = delivery
-                    && (progress_stage != last_stage || last_report.elapsed() >= Duration::from_secs(2))
+                    && should_report_durable_progress(
+                        last_stage.as_deref(),
+                        last_eta,
+                        progress_stage.as_deref(),
+                        progress_eta,
+                        last_report.elapsed(),
+                    )
                 {
                     last_stage = progress_stage;
+                    last_eta = progress_eta;
                     last_report = std::time::Instant::now();
                     if crate::durable::report_status(
                         state,
                         &job.job_id,
                         &del.job_token,
                         Some(&session.relay_token_hash),
-                        Some(&value),
+                        Some(&durable_value),
                     )
                     .await
                     .unwrap_or(false)
@@ -2988,5 +3047,87 @@ mod failure_tests {
             assert!(!failure.to_string().contains("private"));
         }
         assert!(free_tier_limit_from_wire(br#"{"detail":{"code":"other"}}"#).is_none());
+    }
+
+    #[test]
+    fn durable_progress_payload_propagates_eta_and_clears_when_generating() {
+        for eta in [25_u64, 150, 180] {
+            let queued = json!({
+                "stage": "queued",
+                "percent": 0,
+                "queue": { "position": 3, "estimatedWaitSeconds": eta }
+            });
+            let durable = durable_progress_payload(&queued);
+            assert_eq!(durable["stage"], "queued");
+            assert_eq!(durable["eta_seconds"], eta);
+            assert_eq!(durable["queue_position"], 3);
+            assert_eq!(durable["queue"]["estimatedWaitSeconds"], eta);
+        }
+
+        let invalid = json!({
+            "stage": "queued",
+            "percent": 0,
+            "queue": { "position": 0, "estimatedWaitSeconds": 0 }
+        });
+        let cleaned = durable_progress_payload(&invalid);
+        assert!(cleaned.get("eta_seconds").is_none());
+        assert!(cleaned.get("queue_position").is_none());
+        assert!(cleaned.get("queue").is_none());
+
+        let generating = json!({
+            "stage": "generating",
+            "percent": 40,
+            "eta_seconds": 30,
+            "queue_position": 1,
+            "queue": { "position": 1, "estimatedWaitSeconds": 30 }
+        });
+        let running = durable_progress_payload(&generating);
+        assert_eq!(running, json!({ "stage": "generating", "percent": 40 }));
+    }
+
+    #[test]
+    fn durable_progress_reporting_flushes_first_eta_and_stage_transitions() {
+        assert!(should_report_durable_progress(
+            None,
+            None,
+            Some("queued"),
+            None,
+            Duration::from_millis(0),
+        ));
+        assert!(should_report_durable_progress(
+            Some("queued"),
+            None,
+            Some("queued"),
+            Some(45),
+            Duration::from_millis(100),
+        ));
+        assert!(should_report_durable_progress(
+            Some("queued"),
+            Some(45),
+            Some("queued"),
+            None,
+            Duration::from_millis(100),
+        ));
+        assert!(!should_report_durable_progress(
+            Some("queued"),
+            Some(45),
+            Some("queued"),
+            Some(40),
+            Duration::from_millis(500),
+        ));
+        assert!(should_report_durable_progress(
+            Some("queued"),
+            Some(45),
+            Some("queued"),
+            Some(40),
+            Duration::from_secs(2),
+        ));
+        assert!(should_report_durable_progress(
+            Some("queued"),
+            Some(45),
+            Some("generating"),
+            None,
+            Duration::from_millis(50),
+        ));
     }
 }

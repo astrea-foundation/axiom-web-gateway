@@ -221,7 +221,10 @@ framing and metadata. `video_queue: true` opts into the extended video queue
 deadline.
 
 The authenticated session advertises `image_queue: 1` when the gateway supports
-the long wait. The SDK includes `image_queue: true` on an image RPC only when
+the long wait. Image requests stream bounded `image_progress` (including optional
+`queue` wait estimate while queued) and `image_chunk` frames. Durable job status
+reports propagate queued wait estimates (`eta_seconds` alongside `queue`) while
+queued and omit them once execution or finishing begins. The SDK includes `image_queue: true` on an image RPC only when
 the gateway advertised support and the delegation has time for the full wait.
 It can acquire a fresh verified session for image upload and execution. Older
 SDKs, older gateways and accounts outside the API rollout use the worker's
