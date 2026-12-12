@@ -71,8 +71,8 @@ export function sessionRejection(code: unknown): GatewaySessionError {
 }
 
 const requestStages = new Set(['request_validation','model_catalog','model_selection','trust_policy','upstream_attestation','upstream_exchange','upload_binding','capacity']);
-const requestCodes = new Set(['REQUEST_FAILED','CONFIGURATION_ERROR','AUTHENTICATION_FAILED','INSUFFICIENT_CREDIT','RATE_LIMITED','TRIAL_CAPACITY','FREE_DAILY_IMAGE_LIMIT','FREE_DAILY_VIDEO_LIMIT','FREE_CONCURRENT_CHAT_LIMIT','FREE_CONCURRENT_IMAGE_LIMIT','FREE_CONCURRENT_VIDEO_LIMIT','MODEL_UNAVAILABLE','CAPABILITY_MISMATCH','ATTESTATION_UNAVAILABLE','ATTESTATION_REJECTED','ATTESTATION_EXPIRED','ATTESTATION_KEY_CHANGED','PROTOCOL_UNSUPPORTED','SESSION_NOT_ACCEPTED','RECEIPT_UNAVAILABLE','CONTEXT_LENGTH_EXCEEDED','INVALID_REQUEST','INVALID_RESPONSE','CANCELLED','TRANSIENT_FAILURE','STREAM_TIMEOUT','STREAM_INTERRUPTED','RESPONSE_TOO_LARGE','PROVIDER_DISCONNECTED']);
-const freeLimitMessage = (code: string, retryAt?: number): string | null => {
+const requestCodes = new Set(['REQUEST_FAILED','CONFIGURATION_ERROR','AUTHENTICATION_FAILED','INSUFFICIENT_CREDIT','RATE_LIMITED','TRIAL_CAPACITY','FREE_DAILY_IMAGE_LIMIT','FREE_DAILY_VIDEO_LIMIT','FREE_CONCURRENT_CHAT_LIMIT','FREE_CONCURRENT_IMAGE_LIMIT','FREE_CONCURRENT_VIDEO_LIMIT','CONCURRENT_CHAT_LIMIT','CONCURRENT_IMAGE_LIMIT','CONCURRENT_VIDEO_LIMIT','MODEL_UNAVAILABLE','CAPABILITY_MISMATCH','ATTESTATION_UNAVAILABLE','ATTESTATION_REJECTED','ATTESTATION_EXPIRED','ATTESTATION_KEY_CHANGED','PROTOCOL_UNSUPPORTED','SESSION_NOT_ACCEPTED','RECEIPT_UNAVAILABLE','CONTEXT_LENGTH_EXCEEDED','INVALID_REQUEST','INVALID_RESPONSE','CANCELLED','TRANSIENT_FAILURE','STREAM_TIMEOUT','STREAM_INTERRUPTED','RESPONSE_TOO_LARGE','PROVIDER_DISCONNECTED']);
+const limitMessage = (code: string, retryAt?: number): string | null => {
   const validReset = retryAt && Number.isFinite(new Date(retryAt * 1000).getTime())
     ? new Date(retryAt * 1000).toLocaleString()
     : null;
@@ -91,6 +91,12 @@ const freeLimitMessage = (code: string, retryAt?: number): string | null => {
       return 'Free plan concurrency limit reached: up to 2 concurrent image generations at a time. Wait for one to finish or upgrade your plan.';
     case 'FREE_CONCURRENT_VIDEO_LIMIT':
       return 'Free plan concurrency limit reached: up to 1 concurrent video generation at a time. Wait for it to finish or upgrade your plan.';
+    case 'CONCURRENT_CHAT_LIMIT':
+      return 'Concurrent chat limit reached for your plan. Wait for a chat to finish before starting another.';
+    case 'CONCURRENT_IMAGE_LIMIT':
+      return 'Concurrent image generation limit reached for your plan. Wait for one to finish before starting another.';
+    case 'CONCURRENT_VIDEO_LIMIT':
+      return 'Concurrent video generation limit reached for your plan. Wait for one to finish before starting another.';
     default:
       return null;
   }
@@ -98,7 +104,7 @@ const freeLimitMessage = (code: string, retryAt?: number): string | null => {
 /** Operational metadata authenticated to this request; never provider error text. */
 export class GatewayRequestError extends Error {
   constructor(readonly code: string, readonly stage?: string, readonly retryAt?: number, readonly preGeneration = false) {
-    const limitDetail = freeLimitMessage(code, retryAt);
+    const limitDetail = limitMessage(code, retryAt);
     super(limitDetail ?? (code === 'RATE_LIMITED' ? 'The provider is busy. Try again shortly.'
       : code === 'INSUFFICIENT_CREDIT' ? 'Insufficient balance. Top up your Axiom balance to continue.'
       : code === 'TRIAL_CAPACITY' ? (retryAt && Number.isFinite(new Date(retryAt * 1000).getTime())

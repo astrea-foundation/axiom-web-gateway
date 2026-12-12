@@ -159,3 +159,18 @@ test('free tier limit failure codes preserve typed code and optional retry times
     assert.equal(err.message.includes('private'), false);
   }
 });
+
+test('paid concurrency limit failure codes preserve typed code without leaking diagnostics', () => {
+  for (const [code, fragment] of [
+    ['CONCURRENT_CHAT_LIMIT', 'Concurrent chat limit reached for your plan'],
+    ['CONCURRENT_IMAGE_LIMIT', 'Concurrent image generation limit reached for your plan'],
+    ['CONCURRENT_VIDEO_LIMIT', 'Concurrent video generation limit reached for your plan'],
+  ] as const) {
+    const err = requestFailure({ code, stage: 'capacity', message: 'private upstream secret' });
+    assert.equal(err.code, code);
+    assert.equal(err.stage, 'capacity');
+    assert.equal(err.preGeneration, false);
+    assert.equal(err.message.includes(fragment), true);
+    assert.equal(err.message.includes('private'), false);
+  }
+});
