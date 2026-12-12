@@ -2157,6 +2157,14 @@ async fn admit_execution(
     Ok(permit)
 }
 
+fn overflow_progress(stage: ImageGenerationStage, percent: u8) -> ImageGenerationProgress {
+    ImageGenerationProgress {
+        stage,
+        percent,
+        queue: None,
+    }
+}
+
 async fn try_chutes_image(
     state: &State,
     session: &Session,
@@ -2222,11 +2230,7 @@ async fn try_chutes_image(
         .context("missing image overflow price")?;
     ensure!(!cancellation.is_cancelled(), "image request cancelled");
     progress
-        .send(ImageGenerationProgress {
-            stage: ImageGenerationStage::Generating,
-            percent: 1,
-            queue: None,
-        })
+        .send(overflow_progress(ImageGenerationStage::Generating, 1))
         .await?;
     // After dispatch, execution is potentially billable and the one-use nonce
     // is spent. Transport or authentication failures cannot switch providers.
@@ -2237,11 +2241,7 @@ async fn try_chutes_image(
     };
     let completed_at = now();
     progress
-        .send(ImageGenerationProgress {
-            stage: ImageGenerationStage::Finishing,
-            percent: 99,
-            queue: None,
-        })
+        .send(overflow_progress(ImageGenerationStage::Finishing, 99))
         .await?;
     let receipt = json!({
         "op": "settle", "reservation_id": reservation_id, "request_id": request_id,
