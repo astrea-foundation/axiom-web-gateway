@@ -9,7 +9,7 @@ import { ProofRefresh } from './proof.js';
 import { GatewayAccountError, GatewayBadRequestError, GatewayRestartedError, GatewaySessionError, GatewayStreamInterruptedError, sessionRejection } from './errors.js';
 import { SessionLifecycle } from './session-lifecycle.js';
 import type { VideoAspectRatio } from './video.js';
-export { GatewayAccountError, GatewaySessionError, GatewayRestartedError, GatewayRequestError, GatewayStreamInterruptedError, GatewayDurableResultReadyError } from './errors.js';
+export { GatewayAccountError, GatewaySessionError, GatewayRestartedError, GatewayRequestError, GatewayStreamInterruptedError, GatewayDurableResultReadyError, GatewayMediaPreparationError } from './errors.js';
 export { requestImage, type GatewayImage, type ImageOptions, type ImageReference, type ImageProgress } from './image.js';
 export { requestVideo, type DurableDelivery, type GatewayVideo, type VideoAspectRatio, type VideoOptions, type VideoProgress, type VideoQueueEstimate } from './video.js';
 export { DURABLE_JOB_PROTOCOL, generateDurableDeliveryKey, openDurableImageArtifact, openDurableVideoArtifact, type OpenDurableArtifactOptions } from './durable.js';

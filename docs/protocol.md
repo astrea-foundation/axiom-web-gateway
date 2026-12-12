@@ -300,3 +300,11 @@ original deadline; older gateways receive no resume operations.
 Typed upstream failures are returned normally after recovery. A fresh generation
 requires a separate account-authorized backend recovery grant that reconciles
 its predecessor's charge; the gateway never blindly resends provider ciphertext.
+
+### Durable media preparation
+
+For durable image and video requests the SDK reports a
+`GatewayMediaPreparationError` when session preparation or reference upload
+fails before the generation RPC. The caller can retire that unused reservation.
+An interruption after the RPC starts can leave a live job. Recover it using
+its original request identity and delivery key without dispatching it again.

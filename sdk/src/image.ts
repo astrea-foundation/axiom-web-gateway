@@ -1,7 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import type { GatewayClient } from './index.js';
 import { validateDurableDelivery, type DurableDelivery } from './video.js';
-import { GatewayDurableResultReadyError } from './errors.js';
+import { GatewayDurableResultReadyError, GatewayMediaPreparationError } from './errors.js';
 
 export interface ImageReference { id: string; bytes: Uint8Array; mimeType: 'image/png' | 'image/jpeg'; name?: string }
 export interface ImageProgress { stage: 'queued' | 'generating' | 'finishing'; percent: number }
@@ -75,7 +75,10 @@ export async function requestImage(client: GatewayClient, options: ImageOptions,
   const requestId = options.requestId ?? crypto.randomUUID().replaceAll('-','');
   if (!/^[0-9a-f]{32}$/.test(requestId)) throw new Error('Invalid request identity');
   const wireDelivery = options.delivery ? validateDurableDelivery(options.delivery) : undefined;
-  const imageSession = await client.imageSession(signal);
+  const imageSession = await client.imageSession(signal).catch(error => {
+    if (wireDelivery && !signal?.aborted) throw new GatewayMediaPreparationError(error);
+    throw error;
+  });
   if (wireDelivery && imageSession.durableJobs === false) {
     throw new Error('Gateway does not support durable job delivery');
   }
@@ -127,6 +130,7 @@ export async function requestImage(client: GatewayClient, options: ImageOptions,
     if (release && (!started || !options.delivery || signal?.aborted === true)) {
       await imageSession.rpc({ op:'upload_abort', target_request_id:requestId },()=>{}, { signal:AbortSignal.timeout(5000) }).catch(()=>{});
     }
+    if (!started && wireDelivery && !signal?.aborted) throw new GatewayMediaPreparationError(error);
     throw error;
   } finally {
     release?.();

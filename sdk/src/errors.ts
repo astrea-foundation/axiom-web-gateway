@@ -15,6 +15,16 @@ export class GatewayStreamInterruptedError extends Error {
   }
 }
 
+/** A durable reservation exists, but no generation RPC was attempted.
+ * A reference upload can reach the gateway without ever dispatching inference.
+ */
+export class GatewayMediaPreparationError extends Error {
+  constructor(cause: unknown) {
+    super('Media preparation failed before generation started. Please try again.', { cause });
+    this.name = 'GatewayMediaPreparationError';
+  }
+}
+
 export class GatewayBadRequestError extends Error {
   constructor(options?: ErrorOptions) {
     super('Authenticated gateway response required', options);

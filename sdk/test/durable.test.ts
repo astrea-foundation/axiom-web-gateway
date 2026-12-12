@@ -5,6 +5,8 @@ import {
   DURABLE_JOB_PROTOCOL,
   GatewayClient,
   GatewayDurableResultReadyError,
+  GatewayMediaPreparationError,
+  GatewayStreamInterruptedError,
   generateDurableDeliveryKey,
   openDurableImageArtifact,
   openDurableVideoArtifact,
@@ -316,4 +318,26 @@ test('durable mode never cancels on persistent disconnect or durable_dropbox_rea
     delivery: { jobToken: 'axj_' + 'C'.repeat(43), deliveryKeyBase64Url: generateDurableDeliveryKey() },
   }, undefined, controller.signal));
   assert.equal(abortOps.includes('cancel'), true);
+});
+
+test('durable image and video distinguish reference upload failure from an interrupted generation', async () => {
+  const options = {
+    model: 'm', prompt: 'sunset',
+    references: [{ id: 'ref', mimeType: 'image/png' as const, bytes: new Uint8Array([1]) }],
+    delivery: { jobToken: 'axj_' + 'C'.repeat(43), deliveryKeyBase64Url: generateDurableDeliveryKey() },
+  };
+  for (const request of [requestImage, requestVideo]) {
+    const failure = new GatewayStreamInterruptedError();
+    const client = {
+      imageSession: async () => client,
+      videoSession: async () => client,
+      retain: () => () => {},
+      upload: async () => { throw failure; },
+      rpc: async ({ op }: { op: string }) => { if (op !== 'upload_abort') throw failure; },
+    } as unknown as GatewayClient;
+    await assert.rejects(request(client, options),
+      error => error instanceof GatewayMediaPreparationError && error.cause === failure);
+    client.upload = async () => '1'.repeat(32);
+    await assert.rejects(request(client, options), error => error === failure);
+  }
 });

@@ -1,7 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import type { GatewayClient } from './index.js';
 import type { ImageReference } from './image.js';
-import { GatewayDurableResultReadyError } from './errors.js';
+import { GatewayDurableResultReadyError, GatewayMediaPreparationError } from './errors.js';
 
 export type VideoAspectRatio = '1:1' | '16:9' | '9:16' | '4:3' | '3:4' | '3:2' | '2:3';
 export interface VideoQueueEstimate { position: number; estimatedWaitSeconds?: number }
@@ -143,7 +143,10 @@ export async function requestVideo(
     throw new Error('Invalid request identity');
   }
   const wireDelivery = options.delivery ? validateDurableDelivery(options.delivery) : undefined;
-  const videoSession = await client.videoSession(signal);
+  const videoSession = await client.videoSession(signal).catch(error => {
+    if (wireDelivery && !signal?.aborted) throw new GatewayMediaPreparationError(error);
+    throw error;
+  });
   if (wireDelivery && videoSession.durableJobs === false) {
     throw new Error('Gateway does not support durable job delivery');
   }
@@ -212,6 +215,7 @@ export async function requestVideo(
     if (release && (!started || !options.delivery || signal?.aborted === true)) {
       await videoSession.rpc({ op: 'upload_abort', target_request_id: requestId }, () => {}, { signal: AbortSignal.timeout(5000) }).catch(() => {});
     }
+    if (!started && wireDelivery && !signal?.aborted) throw new GatewayMediaPreparationError(error);
     throw error;
   } finally {
     release?.();
