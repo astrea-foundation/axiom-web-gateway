@@ -225,11 +225,14 @@ the long wait. Image requests stream bounded `image_progress` (including optiona
 `queue` wait estimate while queued) and `image_chunk` frames. Durable job status
 reports propagate queued wait estimates (`eta_seconds` alongside `queue`) while
 queued and omit them once execution or finishing begins. The SDK includes `image_queue: true` on an image RPC only when
-the gateway advertised support and the delegation has time for the full wait.
+the gateway advertised support and the delegation has at least 830 seconds left.
 It can acquire a fresh verified session for image upload and execution. Older
 SDKs, older gateways and accounts outside the API rollout use the worker's
-short wait. The opt-in gives image RPCs fourteen minutes for the ten-minute
-queue, generation and delivery. Other RPC deadlines stay at ten minutes. When
+short wait. Queued image RPCs allow 30 minutes to wait and four for generation
+and delivery. Queued video RPCs allow 70 minutes to wait and five for generation
+and delivery. The SDK adds ten seconds for transport. These are upper bounds.
+Session, delegation, and attestation expiry still apply independently, so a
+shorter credential lifetime can end the wait earlier. When
 a queued image is stopped, the gateway allows time for the shared client to
 release the queue position.
 

@@ -175,13 +175,13 @@ impl Operation {
         match self {
             Self::Video {
                 video_queue: true, ..
-            } => Duration::from_secs(2100),
-            Self::Video { .. }
-            | Self::Image {
+            } => Duration::from_secs(4500),
+            Self::Video { .. } => Duration::from_secs(840),
+            Self::Image {
                 image_queue: true, ..
             } => {
                 // The queue, generation grant and verified media delivery each need time.
-                Duration::from_secs(840)
+                Duration::from_secs(2040)
             }
             _ => Duration::from_secs(600),
         }
@@ -255,18 +255,21 @@ fn admit_session(
     Ok(())
 }
 
+const MAX_ACTIVE_REQUESTS_PER_ACCOUNT: usize = 24;
+const MAX_REPLAYS_PER_SESSION: usize = 9;
+
 #[derive(Debug)]
-struct FreeTierLimitRejection {
+struct AccountLimitRejection {
     code: &'static str,
 }
 
-impl std::fmt::Display for FreeTierLimitRejection {
+impl std::fmt::Display for AccountLimitRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("free tier limit reached")
+        f.write_str("account limit reached")
     }
 }
 
-impl std::error::Error for FreeTierLimitRejection {}
+impl std::error::Error for AccountLimitRejection {}
 
 fn is_free_tier_limit_code(code: &str) -> bool {
     matches!(
@@ -281,7 +284,7 @@ fn is_free_tier_limit_code(code: &str) -> bool {
     )
 }
 
-fn free_tier_limit_from_wire(body: &[u8]) -> Option<FreeTierLimitRejection> {
+fn account_limit_from_wire(body: &[u8]) -> Option<AccountLimitRejection> {
     let parsed = serde_json::from_slice::<Value>(body).ok()?;
     let detail = parsed.get("detail")?;
     let code = match detail.get("code").and_then(Value::as_str)? {
@@ -292,9 +295,12 @@ fn free_tier_limit_from_wire(body: &[u8]) -> Option<FreeTierLimitRejection> {
         "free_concurrent_chat_limit" => "FREE_CONCURRENT_CHAT_LIMIT",
         "free_concurrent_image_limit" => "FREE_CONCURRENT_IMAGE_LIMIT",
         "free_concurrent_video_limit" => "FREE_CONCURRENT_VIDEO_LIMIT",
+        "concurrent_stream_limit" | "concurrent_chat_limit" => "CONCURRENT_CHAT_LIMIT",
+        "concurrent_image_limit" => "CONCURRENT_IMAGE_LIMIT",
+        "concurrent_video_limit" => "CONCURRENT_VIDEO_LIMIT",
         _ => return None,
     };
-    Some(FreeTierLimitRejection { code })
+    Some(AccountLimitRejection { code })
 }
 
 async fn parse_overflow_response(mut response: reqwest::Response) -> Result<Value> {
@@ -306,7 +312,7 @@ async fn parse_overflow_response(mut response: reqwest::Response) -> Result<Valu
             }
             bytes.extend_from_slice(&chunk);
         }
-        if let Some(limit) = free_tier_limit_from_wire(&bytes) {
+        if let Some(limit) = account_limit_from_wire(&bytes) {
             return Err(anyhow::Error::new(limit).context(RequestPhase::Capacity));
         }
         return Err(chutes_image::OverflowAccountError {
@@ -833,7 +839,7 @@ async fn acquire_replay(
         if replies.contains_key(request_id) {
             return None;
         }
-        if replies.len() >= 4 && !evict_finished_reply(&mut replies) {
+        if replies.len() >= MAX_REPLAYS_PER_SESSION && !evict_finished_reply(&mut replies) {
             return None;
         }
         if let Some(log) = crate::recovery::Replay::new_in(&state.replays) {
@@ -866,7 +872,7 @@ async fn acquire_replay(
     }
     let mut replies = session.replies.lock().await;
     if replies.contains_key(request_id)
-        || (replies.len() >= 4 && !evict_finished_reply(&mut replies))
+        || (replies.len() >= MAX_REPLAYS_PER_SESSION && !evict_finished_reply(&mut replies))
     {
         return None;
     }
@@ -1300,14 +1306,23 @@ async fn reserve_media_execution(
     let active_key = (session.account.clone(), request_id.to_owned());
     let mut active = state.active.lock().await;
     ensure!(
-        active
-            .keys()
-            .filter(|(account, _)| account == &session.account)
-            .count()
-            < 5
-            && !active.contains_key(&active_key),
+        !active.contains_key(&active_key),
         "account concurrency reached"
     );
+    if active
+        .keys()
+        .filter(|(account, _)| account == &session.account)
+        .count()
+        >= MAX_ACTIVE_REQUESTS_PER_ACCOUNT
+    {
+        let code = if kind == "video" {
+            "CONCURRENT_VIDEO_LIMIT"
+        } else {
+            "CONCURRENT_IMAGE_LIMIT"
+        };
+        return Err(anyhow::Error::new(AccountLimitRejection { code })
+        .context(RequestPhase::Capacity));
+    }
     let mut requests = session.requests.lock().await;
     requests.retain(|_, expiry| *expiry > now());
     ensure!(
@@ -2080,7 +2095,7 @@ async fn media_rpc_response(
 pub(crate) fn request_failure(error: Option<&anyhow::Error>, cancelled: bool) -> Value {
     let secure = error
         .and_then(|e| e.downcast_ref::<axiom_web_gateway_core::secure_client::SecureClientError>());
-    let limit = error.and_then(|e| e.downcast_ref::<FreeTierLimitRejection>());
+    let limit = error.and_then(|e| e.downcast_ref::<AccountLimitRejection>());
     let overflow = error.and_then(|e| e.downcast_ref::<chutes_image::OverflowAccountError>());
     let code = if cancelled {
         "CANCELLED"
@@ -2127,14 +2142,18 @@ async fn admit_execution(
     let active_key = (session.account.clone(), request_id.to_owned());
     let mut active = state.active.lock().await;
     ensure!(
-        active
-            .keys()
-            .filter(|(account, _)| account == &session.account)
-            .count()
-            < 5
-            && !active.contains_key(&active_key),
+        !active.contains_key(&active_key),
         "account concurrency reached"
     );
+    if active
+        .keys()
+        .filter(|(account, _)| account == &session.account)
+        .count()
+        >= MAX_ACTIVE_REQUESTS_PER_ACCOUNT
+    {
+        return Err(anyhow::Error::new(AccountLimitRejection { code: "CONCURRENT_CHAT_LIMIT" })
+        .context(RequestPhase::Capacity));
+    }
     let mut requests = session.requests.lock().await;
     requests.retain(|_, expiry| *expiry > now());
     ensure!(
@@ -2191,7 +2210,7 @@ async fn try_chutes_image(
         } => match prepared {
             Ok(value) => value,
             Err(error) => {
-                if error.downcast_ref::<FreeTierLimitRejection>().is_some()
+                if error.downcast_ref::<AccountLimitRejection>().is_some()
                     || error
                         .downcast_ref::<chutes_image::OverflowAccountError>()
                         .is_some_and(|e| {
@@ -2407,7 +2426,7 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(queued.timeout(), Duration::from_secs(840));
+        assert_eq!(queued.timeout(), Duration::from_secs(2040));
         payload["overflow_only"] = json!(true);
         assert!(matches!(
             serde_json::from_value::<Operation>(payload.clone()).unwrap(),
@@ -2442,7 +2461,7 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(video.timeout(), Duration::from_secs(2100));
+        assert_eq!(video.timeout(), Duration::from_secs(4500));
 
         let wide_video: Operation = serde_json::from_value(json!({
             "op": "video",
@@ -2642,7 +2661,7 @@ mod tests {
     use hpke::{Deserializable as _, Serializable as _, kem::X25519HkdfSha256};
     use rand::{SeedableRng as _, rngs::StdRng};
 
-    fn output() -> (
+    pub(super) fn output() -> (
         Output,
         mpsc::Receiver<std::result::Result<Bytes, std::io::Error>>,
     ) {
@@ -3039,7 +3058,7 @@ mod failure_tests {
     }
 
     #[test]
-    fn free_tier_limit_wire_codes_map_safely_in_overflow_and_request_failure() {
+    fn account_limit_wire_codes_map_safely_in_overflow_and_request_failure() {
         for (wire, expected) in [
             ("free_lifetime_image_limit", "FREE_LIFETIME_IMAGE_LIMIT"),
             ("free_daily_image_limit", "FREE_DAILY_IMAGE_LIMIT"),
@@ -3048,11 +3067,15 @@ mod failure_tests {
             ("free_concurrent_chat_limit", "FREE_CONCURRENT_CHAT_LIMIT"),
             ("free_concurrent_image_limit", "FREE_CONCURRENT_IMAGE_LIMIT"),
             ("free_concurrent_video_limit", "FREE_CONCURRENT_VIDEO_LIMIT"),
+            ("concurrent_stream_limit", "CONCURRENT_CHAT_LIMIT"),
+            ("concurrent_chat_limit", "CONCURRENT_CHAT_LIMIT"),
+            ("concurrent_image_limit", "CONCURRENT_IMAGE_LIMIT"),
+            ("concurrent_video_limit", "CONCURRENT_VIDEO_LIMIT"),
         ] {
             let body = format!(
                 r#"{{"detail":{{"code":"{wire}","message":"private diagnostic","retry_at_unix_seconds":1791849600}}}}"#
             );
-            let parsed = free_tier_limit_from_wire(body.as_bytes()).unwrap();
+            let parsed = account_limit_from_wire(body.as_bytes()).unwrap();
             let err = anyhow::Error::new(parsed).context(RequestPhase::Capacity);
             let failure = request_failure(Some(&err), false);
             assert_eq!(failure["code"], expected);
@@ -3061,7 +3084,165 @@ mod failure_tests {
             assert_eq!(failure["pre_generation"], false);
             assert!(!failure.to_string().contains("private"));
         }
-        assert!(free_tier_limit_from_wire(br#"{"detail":{"code":"other"}}"#).is_none());
+        assert!(account_limit_from_wire(br#"{"detail":{"code":"other"}}"#).is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn gateway_admits_max_tier_active_concurrency_and_session_replays() {
+        let identity = Arc::new(Identity::generate());
+        let auth_key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let state = Arc::new(State {
+            uploads: Mutex::new(crate::uploads::Uploads::default()),
+            media_jobs: Mutex::new(crate::durable::MediaJobRegistry::default()),
+            config: test_config(),
+            identity,
+            authorization_key: auth_key,
+            chutes_images: None,
+            shared_direct_config: None,
+            http: reqwest::Client::new(),
+            collector: RwLock::new(crate::attestation::Collector::test_fixture()),
+            sessions: Mutex::new(BTreeMap::new()),
+            active: Mutex::new(BTreeMap::new()),
+            replays: Arc::new(crate::recovery::ReplayPool::new(16, 1024)),
+            lease: Mutex::new(None),
+            slots: Arc::new(Semaphore::new(32)),
+            proof_slots: Arc::new(Semaphore::new(2)),
+            shutdown: CancellationToken::new(),
+        });
+        let session = Arc::new(Session {
+            id: "01".repeat(32),
+            account: "max-acct".into(),
+            key: BrowserKey {
+                kty: "EC".into(),
+                crv: "P-256".into(),
+                x: String::new(),
+                y: String::new(),
+            },
+            client: Arc::new(
+                SecureClient::new(
+                    SecureClientConfig::new("https://backend.invalid").unwrap(),
+                    ApiCredential::new("synthetic"),
+                )
+                .unwrap(),
+            ),
+            relay_token_hash: "00".repeat(32),
+            overflow_authority: None,
+            expires_at: now() + 900,
+            activity: Activity::new(now()),
+            replays: Mutex::new(BTreeMap::new()),
+            requests: Mutex::new(BTreeMap::new()),
+            replies: Mutex::new(BTreeMap::new()),
+        });
+
+        let mut replay_logs = Vec::new();
+        for idx in 0..MAX_REPLAYS_PER_SESSION {
+            let log = acquire_replay(
+                &state,
+                &session,
+                std::slice::from_ref(&session),
+                &format!("{idx:032x}"),
+            )
+            .await;
+            assert!(log.is_some(), "expected replay slot {idx} to succeed");
+            replay_logs.push(log.unwrap());
+        }
+        assert!(
+            acquire_replay(
+                &state,
+                &session,
+                std::slice::from_ref(&session),
+                &format!("{MAX_REPLAYS_PER_SESSION:032x}"),
+            )
+            .await
+            .is_none()
+        );
+        drop(replay_logs);
+
+        let mut chat_permits = Vec::new();
+        for idx in 0..9 {
+            let (mut out, _rx) = super::tests::output();
+            let permit = admit_execution(
+                &state,
+                &session,
+                &format!("c{idx:031x}"),
+                [1; 16],
+                &CancellationToken::new(),
+                &mut out,
+            )
+            .await
+            .unwrap();
+            chat_permits.push(permit);
+        }
+        let mut media_permits = Vec::new();
+        for idx in 0..8 {
+            media_permits.push(
+                reserve_media_execution(
+                    &state,
+                    &session,
+                    &format!("i{idx:031x}"),
+                    [2; 16],
+                    "image",
+                    &CancellationToken::new(),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        for idx in 0..7 {
+            media_permits.push(
+                reserve_media_execution(
+                    &state,
+                    &session,
+                    &format!("v{idx:031x}"),
+                    [3; 16],
+                    "video",
+                    &CancellationToken::new(),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        assert_eq!(
+            state.active.lock().await.len(),
+            MAX_ACTIVE_REQUESTS_PER_ACCOUNT
+        );
+
+        let (mut out, _rx) = super::tests::output();
+        let chat_err = admit_execution(
+            &state,
+            &session,
+            &"f".repeat(32),
+            [4; 16],
+            &CancellationToken::new(),
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        let chat_failure = request_failure(Some(&chat_err), false);
+        assert_eq!(chat_failure["code"], "CONCURRENT_CHAT_LIMIT");
+        assert_eq!(chat_failure["stage"], "capacity");
+
+        let Err(video_err) = reserve_media_execution(
+            &state,
+            &session,
+            &"e".repeat(32),
+            [5; 16],
+            "video",
+            &CancellationToken::new(),
+            Duration::from_secs(60),
+        )
+        .await
+        else {
+            panic!("expected 25th request to hit capacity");
+        };
+        let video_failure = request_failure(Some(&video_err), false);
+        assert_eq!(video_failure["code"], "CONCURRENT_VIDEO_LIMIT");
+        assert_eq!(video_failure["stage"], "capacity");
+        drop(chat_permits);
+        drop(media_permits);
     }
 
     #[test]

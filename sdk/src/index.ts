@@ -87,9 +87,9 @@ async function attest(options: GatewayOptions, signal?: AbortSignal, minimumSequ
 }
 
 const RPC_TIMEOUT_MS = 610_000;
-const IMAGE_QUEUE_TIMEOUT_MS = 850_000;
+const IMAGE_QUEUE_TIMEOUT_MS = 2_050_000;
 const VIDEO_TIMEOUT_MS = 850_000;
-const VIDEO_QUEUE_TIMEOUT_MS = 2_110_000;
+const VIDEO_QUEUE_TIMEOUT_MS = 4_510_000;
 const MIN_IMAGE_QUEUE_SESSION_SECONDS = 830;
 const MIN_VIDEO_QUEUE_SESSION_SECONDS = 600;
 const VIDEO_RATIOS: ReadonlySet<string> = new Set(['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3']);
