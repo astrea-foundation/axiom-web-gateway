@@ -142,11 +142,13 @@ test('caller abort wins over an already buffered authenticated failure or succes
   }
 });
 
-test('free tier limit failure codes preserve typed code and optional retry timestamp without leaking diagnostics', () => {
+test('free tier limit failure codes preserve typed code and clear retry timestamps without leaking diagnostics', () => {
   const retryAt = 1_791_849_600;
   for (const [code, fragment] of [
-    ['FREE_DAILY_IMAGE_LIMIT', 'up to 30 images per 24 hours'],
-    ['FREE_DAILY_VIDEO_LIMIT', 'up to 10 videos per 24 hours'],
+    ['FREE_LIFETIME_IMAGE_LIMIT', 'up to 10 images per free account'],
+    ['FREE_DAILY_IMAGE_LIMIT', 'up to 10 images per free account'],
+    ['FREE_LIFETIME_VIDEO_LIMIT', 'up to 4 videos per free account'],
+    ['FREE_DAILY_VIDEO_LIMIT', 'up to 4 videos per free account'],
     ['FREE_CONCURRENT_CHAT_LIMIT', 'up to 2 concurrent chats'],
     ['FREE_CONCURRENT_IMAGE_LIMIT', 'up to 2 concurrent image generations'],
     ['FREE_CONCURRENT_VIDEO_LIMIT', 'up to 1 concurrent video generation'],
@@ -154,8 +156,15 @@ test('free tier limit failure codes preserve typed code and optional retry times
     const err = requestFailure({ code, stage: 'capacity', retry_at: retryAt, message: 'private upstream secret' });
     assert.equal(err.code, code);
     assert.equal(err.stage, 'capacity');
-    assert.equal(err.retryAt, retryAt);
+    assert.equal(err.retryAt, undefined);
     assert.equal(err.message.includes(fragment), true);
+    assert.equal(err.message.includes('Upgrade your plan to continue') || code.includes('CONCURRENT'), true);
+    assert.equal(err.message.includes('per 24 hours'), false);
+    assert.equal(err.message.includes('check back'), false);
+    assert.equal(err.message.includes('wait until'), false);
     assert.equal(err.message.includes('private'), false);
   }
+  const trial = requestFailure({ code: 'TRIAL_CAPACITY', stage: 'capacity', retry_at: retryAt });
+  assert.equal(trial.code, 'TRIAL_CAPACITY');
+  assert.equal(trial.retryAt, retryAt);
 });

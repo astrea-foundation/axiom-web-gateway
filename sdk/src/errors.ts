@@ -71,20 +71,15 @@ export function sessionRejection(code: unknown): GatewaySessionError {
 }
 
 const requestStages = new Set(['request_validation','model_catalog','model_selection','trust_policy','upstream_attestation','upstream_exchange','upload_binding','capacity']);
-const requestCodes = new Set(['REQUEST_FAILED','CONFIGURATION_ERROR','AUTHENTICATION_FAILED','INSUFFICIENT_CREDIT','RATE_LIMITED','TRIAL_CAPACITY','FREE_DAILY_IMAGE_LIMIT','FREE_DAILY_VIDEO_LIMIT','FREE_CONCURRENT_CHAT_LIMIT','FREE_CONCURRENT_IMAGE_LIMIT','FREE_CONCURRENT_VIDEO_LIMIT','MODEL_UNAVAILABLE','CAPABILITY_MISMATCH','ATTESTATION_UNAVAILABLE','ATTESTATION_REJECTED','ATTESTATION_EXPIRED','ATTESTATION_KEY_CHANGED','PROTOCOL_UNSUPPORTED','SESSION_NOT_ACCEPTED','RECEIPT_UNAVAILABLE','CONTEXT_LENGTH_EXCEEDED','INVALID_REQUEST','INVALID_RESPONSE','CANCELLED','TRANSIENT_FAILURE','STREAM_TIMEOUT','STREAM_INTERRUPTED','RESPONSE_TOO_LARGE','PROVIDER_DISCONNECTED']);
-const freeLimitMessage = (code: string, retryAt?: number): string | null => {
-  const validReset = retryAt && Number.isFinite(new Date(retryAt * 1000).getTime())
-    ? new Date(retryAt * 1000).toLocaleString()
-    : null;
+const requestCodes = new Set(['REQUEST_FAILED','CONFIGURATION_ERROR','AUTHENTICATION_FAILED','INSUFFICIENT_CREDIT','RATE_LIMITED','TRIAL_CAPACITY','FREE_LIFETIME_IMAGE_LIMIT','FREE_LIFETIME_VIDEO_LIMIT','FREE_DAILY_IMAGE_LIMIT','FREE_DAILY_VIDEO_LIMIT','FREE_CONCURRENT_CHAT_LIMIT','FREE_CONCURRENT_IMAGE_LIMIT','FREE_CONCURRENT_VIDEO_LIMIT','MODEL_UNAVAILABLE','CAPABILITY_MISMATCH','ATTESTATION_UNAVAILABLE','ATTESTATION_REJECTED','ATTESTATION_EXPIRED','ATTESTATION_KEY_CHANGED','PROTOCOL_UNSUPPORTED','SESSION_NOT_ACCEPTED','RECEIPT_UNAVAILABLE','CONTEXT_LENGTH_EXCEEDED','INVALID_REQUEST','INVALID_RESPONSE','CANCELLED','TRANSIENT_FAILURE','STREAM_TIMEOUT','STREAM_INTERRUPTED','RESPONSE_TOO_LARGE','PROVIDER_DISCONNECTED']);
+const freeLimitMessage = (code: string): string | null => {
   switch (code) {
+    case 'FREE_LIFETIME_IMAGE_LIMIT':
     case 'FREE_DAILY_IMAGE_LIMIT':
-      return validReset
-        ? `Free plan daily limit reached: up to 30 images per 24 hours. Upgrade your plan to continue, or check back at ${validReset}.`
-        : 'Free plan daily limit reached: up to 30 images per 24 hours. Upgrade your plan to continue.';
+      return 'Free plan limit reached: up to 10 images per free account. Upgrade your plan to continue.';
+    case 'FREE_LIFETIME_VIDEO_LIMIT':
     case 'FREE_DAILY_VIDEO_LIMIT':
-      return validReset
-        ? `Free plan daily limit reached: up to 10 videos per 24 hours. Upgrade your plan to continue, or check back at ${validReset}.`
-        : 'Free plan daily limit reached: up to 10 videos per 24 hours. Upgrade your plan to continue.';
+      return 'Free plan limit reached: up to 4 videos per free account. Upgrade your plan to continue.';
     case 'FREE_CONCURRENT_CHAT_LIMIT':
       return 'Free plan concurrency limit reached: up to 2 concurrent chats at a time. Wait for a chat to finish or upgrade your plan.';
     case 'FREE_CONCURRENT_IMAGE_LIMIT':
@@ -97,8 +92,9 @@ const freeLimitMessage = (code: string, retryAt?: number): string | null => {
 };
 /** Operational metadata authenticated to this request; never provider error text. */
 export class GatewayRequestError extends Error {
-  constructor(readonly code: string, readonly stage?: string, readonly retryAt?: number, readonly preGeneration = false) {
-    const limitDetail = freeLimitMessage(code, retryAt);
+  readonly retryAt?: number;
+  constructor(readonly code: string, readonly stage?: string, retryAt?: number, readonly preGeneration = false) {
+    const limitDetail = freeLimitMessage(code);
     super(limitDetail ?? (code === 'RATE_LIMITED' ? 'The provider is busy. Try again shortly.'
       : code === 'INSUFFICIENT_CREDIT' ? 'Insufficient balance. Top up your Axiom balance to continue.'
       : code === 'TRIAL_CAPACITY' ? (retryAt && Number.isFinite(new Date(retryAt * 1000).getTime())
@@ -108,6 +104,9 @@ export class GatewayRequestError extends Error {
       : code === 'STREAM_TIMEOUT' ? 'The model stopped responding. Your conversation is saved.'
       : stage ? `Gateway request failed during ${stage} (${code})` : 'Gateway completion failed'));
     this.name = 'GatewayRequestError';
+    if (!limitDetail && retryAt !== undefined) {
+      this.retryAt = retryAt;
+    }
   }
 }
 export function requestFailure(value: unknown): GatewayRequestError {
