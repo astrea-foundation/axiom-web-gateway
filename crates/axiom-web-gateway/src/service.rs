@@ -258,7 +258,6 @@ fn admit_session(
 #[derive(Debug)]
 struct FreeTierLimitRejection {
     code: &'static str,
-    retry_at: Option<i64>,
 }
 
 impl std::fmt::Display for FreeTierLimitRejection {
@@ -269,22 +268,33 @@ impl std::fmt::Display for FreeTierLimitRejection {
 
 impl std::error::Error for FreeTierLimitRejection {}
 
+fn is_free_tier_limit_code(code: &str) -> bool {
+    matches!(
+        code,
+        "FREE_LIFETIME_IMAGE_LIMIT"
+            | "FREE_LIFETIME_VIDEO_LIMIT"
+            | "FREE_DAILY_IMAGE_LIMIT"
+            | "FREE_DAILY_VIDEO_LIMIT"
+            | "FREE_CONCURRENT_CHAT_LIMIT"
+            | "FREE_CONCURRENT_IMAGE_LIMIT"
+            | "FREE_CONCURRENT_VIDEO_LIMIT"
+    )
+}
+
 fn free_tier_limit_from_wire(body: &[u8]) -> Option<FreeTierLimitRejection> {
     let parsed = serde_json::from_slice::<Value>(body).ok()?;
     let detail = parsed.get("detail")?;
     let code = match detail.get("code").and_then(Value::as_str)? {
+        "free_lifetime_image_limit" => "FREE_LIFETIME_IMAGE_LIMIT",
         "free_daily_image_limit" => "FREE_DAILY_IMAGE_LIMIT",
+        "free_lifetime_video_limit" => "FREE_LIFETIME_VIDEO_LIMIT",
         "free_daily_video_limit" => "FREE_DAILY_VIDEO_LIMIT",
         "free_concurrent_chat_limit" => "FREE_CONCURRENT_CHAT_LIMIT",
         "free_concurrent_image_limit" => "FREE_CONCURRENT_IMAGE_LIMIT",
         "free_concurrent_video_limit" => "FREE_CONCURRENT_VIDEO_LIMIT",
         _ => return None,
     };
-    let retry_at = detail
-        .get("retry_at_unix_seconds")
-        .and_then(Value::as_i64)
-        .filter(|at| (1..=253_402_300_799).contains(at));
-    Some(FreeTierLimitRejection { code, retry_at })
+    Some(FreeTierLimitRejection { code })
 }
 
 async fn parse_overflow_response(mut response: reqwest::Response) -> Result<Value> {
@@ -2024,12 +2034,13 @@ pub(crate) fn request_failure(error: Option<&anyhow::Error>, cancelled: bool) ->
     } else {
         "REQUEST_FAILED"
     };
-    let retry_at = limit
-        .and_then(|item| item.retry_at)
-        .or_else(|| {
-            secure.and_then(axiom_web_gateway_core::secure_client::SecureClientError::retry_at)
-        })
-        .or_else(|| overflow.and_then(|e| e.retry_at));
+    let retry_at = if limit.is_some() || is_free_tier_limit_code(code) {
+        None
+    } else {
+        secure
+            .and_then(axiom_web_gateway_core::secure_client::SecureClientError::retry_at)
+            .or_else(|| overflow.and_then(|e| e.retry_at))
+    };
     json!({
         "code": code,
         "stage": error.and_then(|e| e.downcast_ref::<RequestPhase>()).map(ToString::to_string),
@@ -2969,7 +2980,9 @@ mod failure_tests {
     #[test]
     fn free_tier_limit_wire_codes_map_safely_in_overflow_and_request_failure() {
         for (wire, expected) in [
+            ("free_lifetime_image_limit", "FREE_LIFETIME_IMAGE_LIMIT"),
             ("free_daily_image_limit", "FREE_DAILY_IMAGE_LIMIT"),
+            ("free_lifetime_video_limit", "FREE_LIFETIME_VIDEO_LIMIT"),
             ("free_daily_video_limit", "FREE_DAILY_VIDEO_LIMIT"),
             ("free_concurrent_chat_limit", "FREE_CONCURRENT_CHAT_LIMIT"),
             ("free_concurrent_image_limit", "FREE_CONCURRENT_IMAGE_LIMIT"),
@@ -2983,7 +2996,7 @@ mod failure_tests {
             let failure = request_failure(Some(&err), false);
             assert_eq!(failure["code"], expected);
             assert_eq!(failure["stage"], "capacity");
-            assert_eq!(failure["retry_at"], 1_791_849_600);
+            assert!(failure["retry_at"].is_null());
             assert_eq!(failure["pre_generation"], false);
             assert!(!failure.to_string().contains("private"));
         }
