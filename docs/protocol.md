@@ -211,6 +211,25 @@ expiring enclave memory. The shared secure client independently verifies the
 worker and authenticates image responses and billing receipts. Omitted dimensions
 use that worker's signed default, currently 2048 by 2048 for AstreaAI.
 
+Each chat or media operation holds one execution permit, including while
+queued. The controller enforces plan limits and the gateway also limits each
+account to 24 active operations. The instance's `max_concurrency` remains a
+hard cap. One quarter of its permits (rounded up, leaving at least one
+shared permit) are reserved for paid accounts. At 64, all accounts can
+use the first 48 and only paid accounts can use the other 16.
+
+When the shared pool is full and a reserved permit is available, the
+gateway calls `GET /api/v1/web-gateway/admission` on the configured backend
+with the current account's delegated relay credential. Only a successful
+`{"paid":true}` response grants access to the reserve. The gateway never
+uses a browser-supplied tier or caches eligibility. Checks have a two-second
+deadline and consume no execution permits. The API must support this endpoint
+before switching gateway versions. In a mixed rollout an unavailable lookup
+leaves shared slots usable and the reserve closed. Global controller queue
+limits of 100 images and 60 videos are independent of gateway instance
+capacity. Test chat, long media waits, cancellation and paid admission
+together when qualifying a measured deployment.
+
 Video requests (`op: "video"`) require one or two sealed image uploads bound to
 the same account, session, target request and model (with optional
 `opening_reference_index`, `aspect_ratio` in `"1:1" | "16:9" | "9:16" | "4:3" | "3:4" | "3:2" | "2:3"`, and
@@ -221,12 +240,18 @@ framing and metadata. `video_queue: true` opts into the extended video queue
 deadline.
 
 The authenticated session advertises `image_queue: 1` when the gateway supports
-the long wait. The SDK includes `image_queue: true` on an image RPC only when
-the gateway advertised support and the delegation has time for the full wait.
+the long wait. Image requests stream bounded `image_progress` (including optional
+`queue` wait estimate while queued) and `image_chunk` frames. Durable job status
+reports propagate queued wait estimates (`eta_seconds` alongside `queue`) while
+queued and omit them once execution or finishing begins. The SDK includes `image_queue: true` on an image RPC only when
+the gateway advertised support and the delegation has at least 830 seconds left.
 It can acquire a fresh verified session for image upload and execution. Older
 SDKs, older gateways and accounts outside the API rollout use the worker's
-short wait. The opt-in gives image RPCs fourteen minutes for the ten-minute
-queue, generation and delivery. Other RPC deadlines stay at ten minutes. When
+short wait. Queued image RPCs allow 30 minutes to wait and four for generation
+and delivery. Queued video RPCs allow 70 minutes to wait and five for generation
+and delivery. The SDK adds ten seconds for transport. These are upper bounds.
+Session, delegation, and attestation expiry still apply independently, so a
+shorter credential lifetime can end the wait earlier. When
 a queued image is stopped, the gateway allows time for the shared client to
 release the queue position.
 
@@ -300,3 +325,11 @@ original deadline; older gateways receive no resume operations.
 Typed upstream failures are returned normally after recovery. A fresh generation
 requires a separate account-authorized backend recovery grant that reconciles
 its predecessor's charge; the gateway never blindly resends provider ciphertext.
+
+### Durable media preparation
+
+For durable image and video requests the SDK reports a
+`GatewayMediaPreparationError` when session preparation or reference upload
+fails before the generation RPC. The caller can retire that unused reservation.
+An interruption after the RPC starts can leave a live job. Recover it using
+its original request identity and delivery key without dispatching it again.

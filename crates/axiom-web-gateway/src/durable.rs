@@ -36,7 +36,7 @@ pub const REQUEST_SIG_DOMAIN: &[u8] = b"axiom-gateway-job-v1\0";
 pub const MAX_META_JSON_BYTES: usize = 256 * 1024;
 pub const MAX_RAW_MEDIA_BYTES: usize = 40 * 1024 * 1024;
 pub const MAX_DURABLE_ARTIFACT_BYTES: usize = 42 * 1024 * 1024;
-const MAX_JOBS_PER_ACCOUNT: usize = 8;
+const MAX_JOBS_PER_ACCOUNT: usize = 16;
 const MAX_CACHED_MEDIA_BYTES: usize = 128 * 1024 * 1024;
 const COMPLETED_RETENTION: Duration = Duration::from_secs(300);
 
@@ -1288,7 +1288,7 @@ mod tests {
                 token: Zeroizing::new("axl_fixture_lease_01234567890123456789012345".into()),
                 expires_at: now() + 200,
             })),
-            slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            slots: crate::admission::ExecutionSlots::new(2),
             proof_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             shutdown: CancellationToken::new(),
         }
@@ -1419,5 +1419,60 @@ mod tests {
             completed_ref.lock().unwrap().as_deref(),
             Some(sealed.ciphertext_sha256.as_str())
         );
+    }
+
+    #[test]
+    fn media_job_registry_allows_max_tier_concurrent_media_and_evicts_finished() {
+        let mut registry = MediaJobRegistry::default();
+        for idx in 0..8 {
+            registry
+                .insert(
+                    "acct-max",
+                    &format!("a{idx:031x}"),
+                    "image",
+                    CancellationToken::new(),
+                )
+                .unwrap();
+        }
+        for idx in 0..7 {
+            registry
+                .insert(
+                    "acct-max",
+                    &format!("b{idx:031x}"),
+                    "video",
+                    CancellationToken::new(),
+                )
+                .unwrap();
+        }
+        let finished = registry
+            .insert(
+                "acct-max",
+                &format!("c{:031x}", 0),
+                "image",
+                CancellationToken::new(),
+            )
+            .unwrap();
+        assert!(
+            registry
+                .insert(
+                    "acct-max",
+                    &format!("d{:031x}", 0),
+                    "image",
+                    CancellationToken::new(),
+                )
+                .is_err()
+        );
+        finished.fail(json!({"code": "CANCELLED"}));
+        assert!(
+            registry
+                .insert(
+                    "acct-max",
+                    &format!("d{:031x}", 0),
+                    "image",
+                    CancellationToken::new(),
+                )
+                .is_ok()
+        );
+        assert!(registry.get("acct-max", &format!("c{:031x}", 0)).is_none());
     }
 }

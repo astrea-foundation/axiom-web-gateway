@@ -1,10 +1,10 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import type { GatewayClient } from './index.js';
 import type { ImageReference } from './image.js';
-import { GatewayDurableResultReadyError } from './errors.js';
+import { GatewayDurableResultReadyError, GatewayMediaPreparationError } from './errors.js';
 
 export type VideoAspectRatio = '1:1' | '16:9' | '9:16' | '4:3' | '3:4' | '3:2' | '2:3';
-export interface VideoQueueEstimate { position: number; estimatedWaitSeconds?: number }
+export interface VideoQueueEstimate { position?: number; estimatedWaitSeconds?: number }
 export interface VideoProgress { stage: 'queued' | 'generating' | 'finishing'; percent: number; queue?: VideoQueueEstimate }
 export interface GatewayVideo {
   request_id: string; data: string; mime_type: 'video/mp4';
@@ -39,6 +39,25 @@ export function validMp4Header(bytes: Uint8Array): boolean {
   return boxSize >= 12 && boxSize <= bytes.length;
 }
 
+export function validQueueEstimate(queue: unknown): queue is VideoQueueEstimate {
+  if (!queue || typeof queue !== 'object' || Array.isArray(queue)) return false;
+  const record = queue as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== 'position' && key !== 'estimatedWaitSeconds') return false;
+  }
+  const { position, estimatedWaitSeconds } = record;
+  if (position !== undefined && (typeof position !== 'number' || !Number.isInteger(position) || position <= 0)) {
+    return false;
+  }
+  if (
+    estimatedWaitSeconds !== undefined
+    && (typeof estimatedWaitSeconds !== 'number' || !Number.isInteger(estimatedWaitSeconds) || estimatedWaitSeconds <= 0)
+  ) {
+    return false;
+  }
+  return position !== undefined || estimatedWaitSeconds !== undefined;
+}
+
 function validVideoProgress(next: VideoProgress, previous?: VideoProgress): boolean {
   if (!next || typeof next !== 'object') return false;
   const stageIndex = STAGES.indexOf(next.stage);
@@ -47,10 +66,7 @@ function validVideoProgress(next: VideoProgress, previous?: VideoProgress): bool
   if (next.stage === 'finishing' && next.percent !== 99) return false;
   if (previous && (stageIndex < STAGES.indexOf(previous.stage) || next.percent < previous.percent)) return false;
   if (next.queue !== undefined) {
-    if (next.stage !== 'queued' || !next.queue || typeof next.queue !== 'object') return false;
-    const { position, estimatedWaitSeconds } = next.queue;
-    if (!Number.isInteger(position) || position <= 0) return false;
-    if (estimatedWaitSeconds !== undefined && (!Number.isInteger(estimatedWaitSeconds) || estimatedWaitSeconds <= 0)) return false;
+    if (next.stage !== 'queued' || !validQueueEstimate(next.queue)) return false;
   }
   return true;
 }
@@ -143,7 +159,10 @@ export async function requestVideo(
     throw new Error('Invalid request identity');
   }
   const wireDelivery = options.delivery ? validateDurableDelivery(options.delivery) : undefined;
-  const videoSession = await client.videoSession(signal);
+  const videoSession = await client.videoSession(signal).catch(error => {
+    if (wireDelivery && !signal?.aborted) throw new GatewayMediaPreparationError(error);
+    throw error;
+  });
   if (wireDelivery && videoSession.durableJobs === false) {
     throw new Error('Gateway does not support durable job delivery');
   }
@@ -212,6 +231,7 @@ export async function requestVideo(
     if (release && (!started || !options.delivery || signal?.aborted === true)) {
       await videoSession.rpc({ op: 'upload_abort', target_request_id: requestId }, () => {}, { signal: AbortSignal.timeout(5000) }).catch(() => {});
     }
+    if (!started && wireDelivery && !signal?.aborted) throw new GatewayMediaPreparationError(error);
     throw error;
   } finally {
     release?.();

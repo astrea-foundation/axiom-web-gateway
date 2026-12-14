@@ -53,7 +53,7 @@ pub struct State {
     pub active: Mutex<BTreeMap<(String, String), ActiveRequest>>,
     pub replays: Arc<crate::recovery::ReplayPool>,
     pub lease: Mutex<Option<Lease>>,
-    pub slots: Arc<Semaphore>,
+    pub(crate) slots: crate::admission::ExecutionSlots,
     pub proof_slots: Arc<Semaphore>,
     pub shutdown: CancellationToken,
 }
@@ -71,7 +71,7 @@ pub struct Session {
     key: BrowserKey,
     client: Arc<SecureClient>,
     relay_token_hash: String,
-    overflow_authority: Option<Zeroizing<String>>,
+    relay_authority: Zeroizing<String>,
     expires_at: u64,
     activity: Arc<Activity>,
     replays: Mutex<BTreeMap<String, u64>>,
@@ -175,13 +175,13 @@ impl Operation {
         match self {
             Self::Video {
                 video_queue: true, ..
-            } => Duration::from_secs(2100),
-            Self::Video { .. }
-            | Self::Image {
+            } => Duration::from_secs(4500),
+            Self::Video { .. } => Duration::from_secs(840),
+            Self::Image {
                 image_queue: true, ..
             } => {
                 // The queue, generation grant and verified media delivery each need time.
-                Duration::from_secs(840)
+                Duration::from_secs(2040)
             }
             _ => Duration::from_secs(600),
         }
@@ -255,36 +255,52 @@ fn admit_session(
     Ok(())
 }
 
+const MAX_ACTIVE_REQUESTS_PER_ACCOUNT: usize = 24;
+const MAX_REPLAYS_PER_SESSION: usize = 9;
+
 #[derive(Debug)]
-struct FreeTierLimitRejection {
+struct AccountLimitRejection {
     code: &'static str,
-    retry_at: Option<i64>,
 }
 
-impl std::fmt::Display for FreeTierLimitRejection {
+impl std::fmt::Display for AccountLimitRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("free tier limit reached")
+        f.write_str("account limit reached")
     }
 }
 
-impl std::error::Error for FreeTierLimitRejection {}
+impl std::error::Error for AccountLimitRejection {}
 
-fn free_tier_limit_from_wire(body: &[u8]) -> Option<FreeTierLimitRejection> {
+fn is_free_tier_limit_code(code: &str) -> bool {
+    matches!(
+        code,
+        "FREE_LIFETIME_IMAGE_LIMIT"
+            | "FREE_LIFETIME_VIDEO_LIMIT"
+            | "FREE_DAILY_IMAGE_LIMIT"
+            | "FREE_DAILY_VIDEO_LIMIT"
+            | "FREE_CONCURRENT_CHAT_LIMIT"
+            | "FREE_CONCURRENT_IMAGE_LIMIT"
+            | "FREE_CONCURRENT_VIDEO_LIMIT"
+    )
+}
+
+fn account_limit_from_wire(body: &[u8]) -> Option<AccountLimitRejection> {
     let parsed = serde_json::from_slice::<Value>(body).ok()?;
     let detail = parsed.get("detail")?;
     let code = match detail.get("code").and_then(Value::as_str)? {
+        "free_lifetime_image_limit" => "FREE_LIFETIME_IMAGE_LIMIT",
         "free_daily_image_limit" => "FREE_DAILY_IMAGE_LIMIT",
+        "free_lifetime_video_limit" => "FREE_LIFETIME_VIDEO_LIMIT",
         "free_daily_video_limit" => "FREE_DAILY_VIDEO_LIMIT",
         "free_concurrent_chat_limit" => "FREE_CONCURRENT_CHAT_LIMIT",
         "free_concurrent_image_limit" => "FREE_CONCURRENT_IMAGE_LIMIT",
         "free_concurrent_video_limit" => "FREE_CONCURRENT_VIDEO_LIMIT",
+        "concurrent_stream_limit" | "concurrent_chat_limit" => "CONCURRENT_CHAT_LIMIT",
+        "concurrent_image_limit" => "CONCURRENT_IMAGE_LIMIT",
+        "concurrent_video_limit" => "CONCURRENT_VIDEO_LIMIT",
         _ => return None,
     };
-    let retry_at = detail
-        .get("retry_at_unix_seconds")
-        .and_then(Value::as_i64)
-        .filter(|at| (1..=253_402_300_799).contains(at));
-    Some(FreeTierLimitRejection { code, retry_at })
+    Some(AccountLimitRejection { code })
 }
 
 async fn parse_overflow_response(mut response: reqwest::Response) -> Result<Value> {
@@ -296,7 +312,7 @@ async fn parse_overflow_response(mut response: reqwest::Response) -> Result<Valu
             }
             bytes.extend_from_slice(&chunk);
         }
-        if let Some(limit) = free_tier_limit_from_wire(&bytes) {
+        if let Some(limit) = account_limit_from_wire(&bytes) {
             return Err(anyhow::Error::new(limit).context(RequestPhase::Capacity));
         }
         return Err(chutes_image::OverflowAccountError {
@@ -574,7 +590,7 @@ async fn session(
             key,
             client,
             relay_token_hash: hex::encode(Sha256::digest(token.as_bytes())),
-            overflow_authority: state.chutes_images.as_ref().map(|_| Zeroizing::new(token.to_owned())),
+            relay_authority: Zeroizing::new(token.to_owned()),
             expires_at,
             activity: Activity::new(now()),
             replays: Mutex::new(BTreeMap::new()),
@@ -823,7 +839,7 @@ async fn acquire_replay(
         if replies.contains_key(request_id) {
             return None;
         }
-        if replies.len() >= 4 && !evict_finished_reply(&mut replies) {
+        if replies.len() >= MAX_REPLAYS_PER_SESSION && !evict_finished_reply(&mut replies) {
             return None;
         }
         if let Some(log) = crate::recovery::Replay::new_in(&state.replays) {
@@ -856,7 +872,7 @@ async fn acquire_replay(
     }
     let mut replies = session.replies.lock().await;
     if replies.contains_key(request_id)
-        || (replies.len() >= 4 && !evict_finished_reply(&mut replies))
+        || (replies.len() >= MAX_REPLAYS_PER_SESSION && !evict_finished_reply(&mut replies))
     {
         return None;
     }
@@ -1284,20 +1300,35 @@ async fn reserve_media_execution(
 ) -> Result<(OwnedSemaphorePermit, Arc<crate::durable::MediaJob>)> {
     let permit = state
         .slots
-        .clone()
-        .try_acquire_owned()
-        .context(RequestPhase::Capacity)?;
+        .acquire(
+            &state.http,
+            &state.config.backend_origin,
+            &session.relay_authority,
+            cancellation,
+        )
+        .await;
     let active_key = (session.account.clone(), request_id.to_owned());
     let mut active = state.active.lock().await;
     ensure!(
-        active
-            .keys()
-            .filter(|(account, _)| account == &session.account)
-            .count()
-            < 5
-            && !active.contains_key(&active_key),
+        !active.contains_key(&active_key),
         "account concurrency reached"
     );
+    if active
+        .keys()
+        .filter(|(account, _)| account == &session.account)
+        .count()
+        >= MAX_ACTIVE_REQUESTS_PER_ACCOUNT
+    {
+        let code = if kind == "video" {
+            "CONCURRENT_VIDEO_LIMIT"
+        } else {
+            "CONCURRENT_IMAGE_LIMIT"
+        };
+        return Err(
+            anyhow::Error::new(AccountLimitRejection { code }).context(RequestPhase::Capacity)
+        );
+    }
+    let permit = permit.context(RequestPhase::Capacity)?;
     let mut requests = session.requests.lock().await;
     requests.retain(|_, expiry| *expiry > now());
     ensure!(
@@ -1559,6 +1590,55 @@ async fn prepare_image_media(
     })
 }
 
+fn durable_progress_payload(value: &Value) -> Value {
+    let Some(obj) = value.as_object() else {
+        return value.clone();
+    };
+    let mut out = serde_json::Map::new();
+    for (key, field) in obj {
+        if !matches!(key.as_str(), "queue" | "eta_seconds" | "queue_position") {
+            out.insert(key.clone(), field.clone());
+        }
+    }
+    if obj.get("stage").and_then(Value::as_str) == Some("queued")
+        && let Some(queue) = obj.get("queue").and_then(Value::as_object)
+    {
+        let position = queue
+            .get("position")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0);
+        let eta = queue
+            .get("estimatedWaitSeconds")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0);
+        let mut clean_queue = serde_json::Map::new();
+        if let Some(pos) = position {
+            clean_queue.insert("position".into(), json!(pos));
+            out.insert("queue_position".into(), json!(pos));
+        }
+        if let Some(seconds) = eta {
+            clean_queue.insert("estimatedWaitSeconds".into(), json!(seconds));
+            out.insert("eta_seconds".into(), json!(seconds));
+        }
+        if !clean_queue.is_empty() {
+            out.insert("queue".into(), Value::Object(clean_queue));
+        }
+    }
+    Value::Object(out)
+}
+
+fn should_report_durable_progress(
+    last_stage: Option<&str>,
+    last_eta: Option<u64>,
+    next_stage: Option<&str>,
+    next_eta: Option<u64>,
+    elapsed: Duration,
+) -> bool {
+    next_stage != last_stage
+        || next_eta.map(|eta| eta > 150) != last_eta.map(|eta| eta > 150)
+        || elapsed >= Duration::from_secs(2)
+}
+
 async fn drive_media_future<T, P, Fut>(
     state: &Arc<State>,
     session: &Session,
@@ -1591,6 +1671,7 @@ where
         .checked_sub(Duration::from_secs(5))
         .unwrap_or_else(std::time::Instant::now);
     let mut last_stage: Option<String> = None;
+    let mut last_eta: Option<u64> = None;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await;
@@ -1607,18 +1688,27 @@ where
             Some(progress) = receiver.recv() => {
                 let value = serde_json::to_value(progress)?;
                 job.set_progress(value.clone());
-                let progress_stage = value["stage"].as_str().map(str::to_owned);
+                let durable_value = durable_progress_payload(&value);
+                let progress_stage = durable_value["stage"].as_str().map(str::to_owned);
+                let progress_eta = durable_value["eta_seconds"].as_u64();
                 if let Some(del) = delivery
-                    && (progress_stage != last_stage || last_report.elapsed() >= Duration::from_secs(2))
+                    && should_report_durable_progress(
+                        last_stage.as_deref(),
+                        last_eta,
+                        progress_stage.as_deref(),
+                        progress_eta,
+                        last_report.elapsed(),
+                    )
                 {
                     last_stage = progress_stage;
+                    last_eta = progress_eta;
                     last_report = std::time::Instant::now();
                     if crate::durable::report_status(
                         state,
                         &job.job_id,
                         &del.job_token,
                         Some(&session.relay_token_hash),
-                        Some(&value),
+                        Some(&durable_value),
                     )
                     .await
                     .unwrap_or(false)
@@ -2011,7 +2101,7 @@ async fn media_rpc_response(
 pub(crate) fn request_failure(error: Option<&anyhow::Error>, cancelled: bool) -> Value {
     let secure = error
         .and_then(|e| e.downcast_ref::<axiom_web_gateway_core::secure_client::SecureClientError>());
-    let limit = error.and_then(|e| e.downcast_ref::<FreeTierLimitRejection>());
+    let limit = error.and_then(|e| e.downcast_ref::<AccountLimitRejection>());
     let overflow = error.and_then(|e| e.downcast_ref::<chutes_image::OverflowAccountError>());
     let code = if cancelled {
         "CANCELLED"
@@ -2024,12 +2114,13 @@ pub(crate) fn request_failure(error: Option<&anyhow::Error>, cancelled: bool) ->
     } else {
         "REQUEST_FAILED"
     };
-    let retry_at = limit
-        .and_then(|item| item.retry_at)
-        .or_else(|| {
-            secure.and_then(axiom_web_gateway_core::secure_client::SecureClientError::retry_at)
-        })
-        .or_else(|| overflow.and_then(|e| e.retry_at));
+    let retry_at = if limit.is_some() || is_free_tier_limit_code(code) {
+        None
+    } else {
+        secure
+            .and_then(axiom_web_gateway_core::secure_client::SecureClientError::retry_at)
+            .or_else(|| overflow.and_then(|e| e.retry_at))
+    };
     json!({
         "code": code,
         "stage": error.and_then(|e| e.downcast_ref::<RequestPhase>()).map(ToString::to_string),
@@ -2051,20 +2142,31 @@ async fn admit_execution(
 ) -> Result<OwnedSemaphorePermit> {
     let permit = state
         .slots
-        .clone()
-        .try_acquire_owned()
-        .context(RequestPhase::Capacity)?;
+        .acquire(
+            &state.http,
+            &state.config.backend_origin,
+            &session.relay_authority,
+            cancellation,
+        )
+        .await;
     let active_key = (session.account.clone(), request_id.to_owned());
     let mut active = state.active.lock().await;
     ensure!(
-        active
-            .keys()
-            .filter(|(account, _)| account == &session.account)
-            .count()
-            < 5
-            && !active.contains_key(&active_key),
+        !active.contains_key(&active_key),
         "account concurrency reached"
     );
+    if active
+        .keys()
+        .filter(|(account, _)| account == &session.account)
+        .count()
+        >= MAX_ACTIVE_REQUESTS_PER_ACCOUNT
+    {
+        return Err(anyhow::Error::new(AccountLimitRejection {
+            code: "CONCURRENT_CHAT_LIMIT",
+        })
+        .context(RequestPhase::Capacity));
+    }
+    let permit = permit.context(RequestPhase::Capacity)?;
     let mut requests = session.requests.lock().await;
     requests.retain(|_, expiry| *expiry > now());
     ensure!(
@@ -2087,6 +2189,14 @@ async fn admit_execution(
     Ok(permit)
 }
 
+fn overflow_progress(stage: ImageGenerationStage, percent: u8) -> ImageGenerationProgress {
+    ImageGenerationProgress {
+        stage,
+        percent,
+        queue: None,
+    }
+}
+
 async fn try_chutes_image(
     state: &State,
     session: &Session,
@@ -2095,11 +2205,9 @@ async fn try_chutes_image(
     cancellation: &CancellationToken,
     progress: &mpsc::Sender<ImageGenerationProgress>,
 ) -> Result<Option<GeneratedImage>> {
-    let (Some(client), Some(authority), Some(size)) = (
-        &state.chutes_images,
-        &session.overflow_authority,
-        chutes_image::eligible_size(request),
-    ) else {
+    let authority = session.relay_authority.as_str();
+    let (Some(client), Some(size)) = (&state.chutes_images, chutes_image::eligible_size(request))
+    else {
         return Ok(None);
     };
     let start = now();
@@ -2113,7 +2221,7 @@ async fn try_chutes_image(
         } => match prepared {
             Ok(value) => value,
             Err(error) => {
-                if error.downcast_ref::<FreeTierLimitRejection>().is_some()
+                if error.downcast_ref::<AccountLimitRejection>().is_some()
                     || error
                         .downcast_ref::<chutes_image::OverflowAccountError>()
                         .is_some_and(|e| {
@@ -2152,10 +2260,7 @@ async fn try_chutes_image(
         .context("missing image overflow price")?;
     ensure!(!cancellation.is_cancelled(), "image request cancelled");
     progress
-        .send(ImageGenerationProgress {
-            stage: ImageGenerationStage::Generating,
-            percent: 1,
-        })
+        .send(overflow_progress(ImageGenerationStage::Generating, 1))
         .await?;
     // After dispatch, execution is potentially billable and the one-use nonce
     // is spent. Transport or authentication failures cannot switch providers.
@@ -2166,10 +2271,7 @@ async fn try_chutes_image(
     };
     let completed_at = now();
     progress
-        .send(ImageGenerationProgress {
-            stage: ImageGenerationStage::Finishing,
-            percent: 99,
-        })
+        .send(overflow_progress(ImageGenerationStage::Finishing, 99))
         .await?;
     let receipt = json!({
         "op": "settle", "reservation_id": reservation_id, "request_id": request_id,
@@ -2335,7 +2437,7 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(queued.timeout(), Duration::from_secs(840));
+        assert_eq!(queued.timeout(), Duration::from_secs(2040));
         payload["overflow_only"] = json!(true);
         assert!(matches!(
             serde_json::from_value::<Operation>(payload.clone()).unwrap(),
@@ -2370,7 +2472,7 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(video.timeout(), Duration::from_secs(2100));
+        assert_eq!(video.timeout(), Duration::from_secs(4500));
 
         let wide_video: Operation = serde_json::from_value(json!({
             "op": "video",
@@ -2434,7 +2536,7 @@ mod tests {
         );
     }
 
-    fn fixture_session(id: u8, account: &str, current: u64) -> Arc<Session> {
+    pub(super) fn fixture_session(id: u8, account: &str, current: u64) -> Arc<Session> {
         Arc::new(Session {
             id: format!("{id:064x}"),
             account: account.into(),
@@ -2452,7 +2554,7 @@ mod tests {
                 .unwrap(),
             ),
             relay_token_hash: "00".repeat(32),
-            overflow_authority: None,
+            relay_authority: Zeroizing::new(String::new()),
             expires_at: current + 900,
             activity: Activity::new(current),
             replays: Mutex::new(BTreeMap::new()),
@@ -2570,7 +2672,7 @@ mod tests {
     use hpke::{Deserializable as _, Serializable as _, kem::X25519HkdfSha256};
     use rand::{SeedableRng as _, rngs::StdRng};
 
-    fn output() -> (
+    pub(super) fn output() -> (
         Output,
         mpsc::Receiver<std::result::Result<Bytes, std::io::Error>>,
     ) {
@@ -2763,7 +2865,7 @@ mod failure_tests {
                 .unwrap(),
             ),
             relay_token_hash: "00".repeat(32),
-            overflow_authority: None,
+            relay_authority: Zeroizing::new(String::new()),
             expires_at: now() + 900,
             activity: Activity::new(now()),
             replays: Mutex::new(BTreeMap::new()),
@@ -2841,7 +2943,7 @@ mod failure_tests {
             active: Mutex::new(BTreeMap::new()),
             replays,
             lease: Mutex::new(None),
-            slots: Arc::new(Semaphore::new(4)),
+            slots: crate::admission::ExecutionSlots::new(4),
             proof_slots: Arc::new(Semaphore::new(2)),
             shutdown: CancellationToken::new(),
         })
@@ -2900,7 +3002,7 @@ mod failure_tests {
                 .unwrap(),
             ),
             relay_token_hash: "00".repeat(32),
-            overflow_authority: None,
+            relay_authority: Zeroizing::new(String::new()),
             expires_at: now() + 900,
             activity: Activity::new(now()),
             replays: Mutex::new(BTreeMap::new()),
@@ -2967,26 +3069,365 @@ mod failure_tests {
     }
 
     #[test]
-    fn free_tier_limit_wire_codes_map_safely_in_overflow_and_request_failure() {
+    fn account_limit_wire_codes_map_safely_in_overflow_and_request_failure() {
         for (wire, expected) in [
+            ("free_lifetime_image_limit", "FREE_LIFETIME_IMAGE_LIMIT"),
             ("free_daily_image_limit", "FREE_DAILY_IMAGE_LIMIT"),
+            ("free_lifetime_video_limit", "FREE_LIFETIME_VIDEO_LIMIT"),
             ("free_daily_video_limit", "FREE_DAILY_VIDEO_LIMIT"),
             ("free_concurrent_chat_limit", "FREE_CONCURRENT_CHAT_LIMIT"),
             ("free_concurrent_image_limit", "FREE_CONCURRENT_IMAGE_LIMIT"),
             ("free_concurrent_video_limit", "FREE_CONCURRENT_VIDEO_LIMIT"),
+            ("concurrent_stream_limit", "CONCURRENT_CHAT_LIMIT"),
+            ("concurrent_chat_limit", "CONCURRENT_CHAT_LIMIT"),
+            ("concurrent_image_limit", "CONCURRENT_IMAGE_LIMIT"),
+            ("concurrent_video_limit", "CONCURRENT_VIDEO_LIMIT"),
         ] {
             let body = format!(
                 r#"{{"detail":{{"code":"{wire}","message":"private diagnostic","retry_at_unix_seconds":1791849600}}}}"#
             );
-            let parsed = free_tier_limit_from_wire(body.as_bytes()).unwrap();
+            let parsed = account_limit_from_wire(body.as_bytes()).unwrap();
             let err = anyhow::Error::new(parsed).context(RequestPhase::Capacity);
             let failure = request_failure(Some(&err), false);
             assert_eq!(failure["code"], expected);
             assert_eq!(failure["stage"], "capacity");
-            assert_eq!(failure["retry_at"], 1_791_849_600);
+            assert!(failure["retry_at"].is_null());
             assert_eq!(failure["pre_generation"], false);
             assert!(!failure.to_string().contains("private"));
         }
-        assert!(free_tier_limit_from_wire(br#"{"detail":{"code":"other"}}"#).is_none());
+        assert!(account_limit_from_wire(br#"{"detail":{"code":"other"}}"#).is_none());
+    }
+
+    async fn try_admit(
+        state: &State,
+        id: u8,
+        kind: &'static str,
+        relay: &str,
+    ) -> Result<OwnedSemaphorePermit> {
+        let mut session = super::tests::fixture_session(id, &format!("acct-{id}"), now());
+        Arc::get_mut(&mut session).unwrap().relay_authority = Zeroizing::new(relay.to_owned());
+        let request = format!("{id:032x}");
+        let cancel = CancellationToken::new();
+        if kind == "chat" {
+            let (mut out, _rx) = super::tests::output();
+            admit_execution(state, &session, &request, [id; 16], &cancel, &mut out).await
+        } else {
+            reserve_media_execution(
+                state,
+                &session,
+                &request,
+                [id; 16],
+                kind,
+                &cancel,
+                Duration::from_secs(2040),
+            )
+            .await
+            .map(|(permit, _)| permit)
+        }
+    }
+
+    #[tokio::test]
+    async fn free_saturation_preserves_paid_chat_image_and_video_admission() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let api = Router::new().route(
+            "/api/v1/web-gateway/admission",
+            get(move |headers: HeaderMap| async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                let paid = headers[header::AUTHORIZATION] == "Bearer paid";
+                Json(json!({"paid": paid}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        let mut state = test_state(
+            Arc::new(Identity::generate()),
+            Arc::new(crate::recovery::ReplayPool::default()),
+        );
+        let s = Arc::get_mut(&mut state).unwrap();
+        s.config.backend_origin = origin;
+        s.config.max_concurrency = 64;
+        s.slots = crate::admission::ExecutionSlots::new(s.config.max_concurrency);
+        let mut held = Vec::new();
+        for id in 0..48 {
+            let kind = match id {
+                0..30 => "image",
+                30..45 => "video",
+                _ => "chat",
+            };
+            held.push(try_admit(&state, id, kind, "free").await.unwrap());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        for kind in ["chat", "image", "video"] {
+            let err = try_admit(&state, 49, kind, "free").await.unwrap_err();
+            assert_eq!(request_failure(Some(&err), false)["stage"], "capacity");
+        }
+        assert_eq!(state.active.lock().await.len(), 48);
+        for id in 49..65 {
+            let kind = ["image", "video", "chat"][usize::from(id) % 3];
+            held.push(try_admit(&state, id, kind, "paid").await.unwrap());
+        }
+        assert_eq!(state.active.lock().await.len(), 64);
+        assert!(try_admit(&state, 65, "image", "paid").await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 19);
+        release_active(&state, "acct-64", &format!("{:032x}", 64), [64; 16]).await;
+        held.pop();
+        assert!(try_admit(&state, 66, "chat", "free").await.is_err());
+        let _paid = try_admit(&state, 66, "chat", "paid").await.unwrap();
+        release_active(&state, "acct-0", &format!("{:032x}", 0), [0; 16]).await;
+        drop(held.remove(0));
+        let _free = try_admit(&state, 67, "video", "free").await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn gateway_admits_max_tier_active_concurrency_and_session_replays() {
+        let identity = Arc::new(Identity::generate());
+        let auth_key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let state = Arc::new(State {
+            uploads: Mutex::new(crate::uploads::Uploads::default()),
+            media_jobs: Mutex::new(crate::durable::MediaJobRegistry::default()),
+            config: test_config(),
+            identity,
+            authorization_key: auth_key,
+            chutes_images: None,
+            shared_direct_config: None,
+            http: reqwest::Client::new(),
+            collector: RwLock::new(crate::attestation::Collector::test_fixture()),
+            sessions: Mutex::new(BTreeMap::new()),
+            active: Mutex::new(BTreeMap::new()),
+            replays: Arc::new(crate::recovery::ReplayPool::new(16, 1024)),
+            lease: Mutex::new(None),
+            slots: crate::admission::ExecutionSlots::new(32),
+            proof_slots: Arc::new(Semaphore::new(2)),
+            shutdown: CancellationToken::new(),
+        });
+        let session = Arc::new(Session {
+            id: "01".repeat(32),
+            account: "max-acct".into(),
+            key: BrowserKey {
+                kty: "EC".into(),
+                crv: "P-256".into(),
+                x: String::new(),
+                y: String::new(),
+            },
+            client: Arc::new(
+                SecureClient::new(
+                    SecureClientConfig::new("https://backend.invalid").unwrap(),
+                    ApiCredential::new("synthetic"),
+                )
+                .unwrap(),
+            ),
+            relay_token_hash: "00".repeat(32),
+            relay_authority: Zeroizing::new(String::new()),
+            expires_at: now() + 900,
+            activity: Activity::new(now()),
+            replays: Mutex::new(BTreeMap::new()),
+            requests: Mutex::new(BTreeMap::new()),
+            replies: Mutex::new(BTreeMap::new()),
+        });
+
+        let mut replay_logs = Vec::new();
+        for idx in 0..MAX_REPLAYS_PER_SESSION {
+            let log = acquire_replay(
+                &state,
+                &session,
+                std::slice::from_ref(&session),
+                &format!("{idx:032x}"),
+            )
+            .await;
+            assert!(log.is_some(), "expected replay slot {idx} to succeed");
+            replay_logs.push(log.unwrap());
+        }
+        assert!(
+            acquire_replay(
+                &state,
+                &session,
+                std::slice::from_ref(&session),
+                &format!("{MAX_REPLAYS_PER_SESSION:032x}"),
+            )
+            .await
+            .is_none()
+        );
+        drop(replay_logs);
+
+        let mut chat_permits = Vec::new();
+        for idx in 0..9 {
+            let (mut out, _rx) = super::tests::output();
+            let permit = admit_execution(
+                &state,
+                &session,
+                &format!("c{idx:031x}"),
+                [1; 16],
+                &CancellationToken::new(),
+                &mut out,
+            )
+            .await
+            .unwrap();
+            chat_permits.push(permit);
+        }
+        let mut media_permits = Vec::new();
+        for idx in 0..8 {
+            media_permits.push(
+                reserve_media_execution(
+                    &state,
+                    &session,
+                    &format!("i{idx:031x}"),
+                    [2; 16],
+                    "image",
+                    &CancellationToken::new(),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        for idx in 0..7 {
+            media_permits.push(
+                reserve_media_execution(
+                    &state,
+                    &session,
+                    &format!("v{idx:031x}"),
+                    [3; 16],
+                    "video",
+                    &CancellationToken::new(),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        assert_eq!(
+            state.active.lock().await.len(),
+            MAX_ACTIVE_REQUESTS_PER_ACCOUNT
+        );
+
+        let (mut out, _rx) = super::tests::output();
+        let chat_err = admit_execution(
+            &state,
+            &session,
+            &"f".repeat(32),
+            [4; 16],
+            &CancellationToken::new(),
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        let chat_failure = request_failure(Some(&chat_err), false);
+        assert_eq!(chat_failure["code"], "CONCURRENT_CHAT_LIMIT");
+        assert_eq!(chat_failure["stage"], "capacity");
+
+        let Err(video_err) = reserve_media_execution(
+            &state,
+            &session,
+            &"e".repeat(32),
+            [5; 16],
+            "video",
+            &CancellationToken::new(),
+            Duration::from_secs(60),
+        )
+        .await
+        else {
+            panic!("expected 25th request to hit capacity");
+        };
+        let video_failure = request_failure(Some(&video_err), false);
+        assert_eq!(video_failure["code"], "CONCURRENT_VIDEO_LIMIT");
+        assert_eq!(video_failure["stage"], "capacity");
+        drop(chat_permits);
+        drop(media_permits);
+    }
+
+    #[test]
+    fn durable_progress_payload_propagates_eta_and_clears_when_generating() {
+        for eta in [25_u64, 150, 180] {
+            let queued = json!({
+                "stage": "queued",
+                "percent": 0,
+                "queue": { "position": 3, "estimatedWaitSeconds": eta }
+            });
+            let durable = durable_progress_payload(&queued);
+            assert_eq!(durable["stage"], "queued");
+            assert_eq!(durable["eta_seconds"], eta);
+            assert_eq!(durable["queue_position"], 3);
+            assert_eq!(durable["queue"]["estimatedWaitSeconds"], eta);
+        }
+
+        let invalid = json!({
+            "stage": "queued",
+            "percent": 0,
+            "queue": { "position": 0, "estimatedWaitSeconds": 0 }
+        });
+        let cleaned = durable_progress_payload(&invalid);
+        assert!(cleaned.get("eta_seconds").is_none());
+        assert!(cleaned.get("queue_position").is_none());
+        assert!(cleaned.get("queue").is_none());
+
+        let generating = json!({
+            "stage": "generating",
+            "percent": 40,
+            "eta_seconds": 30,
+            "queue_position": 1,
+            "queue": { "position": 1, "estimatedWaitSeconds": 30 }
+        });
+        let running = durable_progress_payload(&generating);
+        assert_eq!(running, json!({ "stage": "generating", "percent": 40 }));
+    }
+
+    #[test]
+    fn durable_progress_reporting_flushes_first_eta_and_stage_transitions() {
+        assert!(should_report_durable_progress(
+            None,
+            None,
+            Some("queued"),
+            None,
+            Duration::from_millis(0),
+        ));
+        assert!(should_report_durable_progress(
+            Some("queued"),
+            None,
+            Some("queued"),
+            Some(45),
+            Duration::from_millis(100),
+        ));
+        assert!(should_report_durable_progress(
+            Some("queued"),
+            Some(45),
+            Some("queued"),
+            None,
+            Duration::from_millis(100),
+        ));
+        for (previous, next) in [(150, 151), (151, 150)] {
+            assert!(should_report_durable_progress(
+                Some("queued"),
+                Some(previous),
+                Some("queued"),
+                Some(next),
+                Duration::from_millis(100),
+            ));
+        }
+        assert!(!should_report_durable_progress(
+            Some("queued"),
+            Some(45),
+            Some("queued"),
+            Some(40),
+            Duration::from_millis(500),
+        ));
+        assert!(should_report_durable_progress(
+            Some("queued"),
+            Some(45),
+            Some("queued"),
+            Some(40),
+            Duration::from_secs(2),
+        ));
+        assert!(should_report_durable_progress(
+            Some("queued"),
+            Some(45),
+            Some("generating"),
+            None,
+            Duration::from_millis(50),
+        ));
     }
 }

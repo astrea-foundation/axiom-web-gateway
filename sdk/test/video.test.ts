@@ -124,8 +124,27 @@ test('invalid references, aspect ratios, durations, progress regressions, or non
     fixture(r => { r.video.sourceImageIds = ['wrong']; }),
     fixture(() => {}, 0, [{ stage: 'generating', percent: 50 }, { stage: 'generating', percent: 40 }]),
     fixture(() => {}, 0, [{ stage: 'generating', percent: 50, queue: { position: 1 } }]),
+    fixture(() => {}, 0, [{ stage: 'queued', percent: 5 }]),
+    fixture(() => {}, 0, [{ stage: 'queued', percent: 0, queue: {} as any }]),
+    fixture(() => {}, 0, [{ stage: 'queued', percent: 0, queue: { position: 2, estimatedWaitSeconds: 0 } }]),
+    fixture(() => {}, 0, [{ stage: 'queued', percent: 0, queue: { position: 2, estimatedWaitSeconds: -5 } }]),
+    fixture(() => {}, 0, [{ stage: 'queued', percent: 0, queue: { position: 2, estimatedWaitSeconds: 12.5 } }]),
+    fixture(() => {}, 0, [{ stage: 'queued', percent: 0, queue: { position: 2, estimatedWaitSeconds: '10' as any } }]),
   ]) {
     await assert.rejects(requestVideo(bad.client, { model: 'm', prompt: 'hi', references: [reference('a')] }));
+  }
+
+  for (const queuedFrame of [
+    { stage: 'queued', percent: 0, queue: { position: 2, estimatedWaitSeconds: 150 } },
+    { stage: 'queued', percent: 0, queue: { position: 4, estimatedWaitSeconds: 151 } },
+    { stage: 'queued', percent: 0, queue: { estimatedWaitSeconds: 45 } },
+    { stage: 'queued', percent: 0, queue: { position: 2 } },
+    { stage: 'queued', percent: 0 },
+  ] as VideoProgress[]) {
+    const seen: VideoProgress[] = [];
+    const { client: qClient } = fixture(() => {}, 0, [queuedFrame, { stage: 'generating', percent: 25 }]);
+    await requestVideo(qClient, { model: 'm', prompt: 'hi', references: [reference('a')] }, p => seen.push(p));
+    assert.deepEqual(seen[0], queuedFrame);
   }
 
   const { client: unsettledClient } = fixture(r => { r.video.usage.settled = false; });

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {createHash} from 'node:crypto';
-import {requestImage, type ImageReference} from '../src/image.js';
+import {requestImage, type ImageProgress, type ImageReference} from '../src/image.js';
 import type {GatewayClient} from '../src/index.js';
 import type {Frame} from '../src/frames.js';
 
@@ -9,11 +9,15 @@ import type {Frame} from '../src/frames.js';
 const data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
 const digest=createHash('sha256').update(Buffer.from(data,'base64')).digest('hex');
 const request='a'.repeat(32);
-function fixture(change: (result: any)=>void=()=>{}, offset=0) {
+function fixture(change: (result: any)=>void=()=>{}, offset=0, progressFrames: ImageProgress[] = []) {
   const calls: string[]=[];
   const client={imageSession:async()=>client,retain:()=>()=>{},upload:async()=>{calls.push('upload');return String(calls.length);},rpc:async(payload:any,frame?:(value:Frame)=>void,options?:{requestId?:string})=>{
     calls.push(payload.op);if(payload.op!=='image') return {};
-    frame?.({protocol:'axiom-gateway-v2',request_id:options!.requestId!,sequence:0,kind:'image_chunk',data:{offset,data}});
+    let seq = 0;
+    for (const p of progressFrames) {
+      frame?.({protocol:'axiom-gateway-v2',request_id:options!.requestId!,sequence:seq++,kind:'image_progress',data:p});
+    }
+    frame?.({protocol:'axiom-gateway-v2',request_id:options!.requestId!,sequence:seq++,kind:'image_chunk',data:{offset,data}});
     // Exact GeneratedImage serde field names, including RequestUsage's binding.
     const result={upstream_response_verified:true,image_data_length:data.length,image:{requestId:request,mimeType:'image/png',width:1,height:1,sha256:digest,sourceImageIds:payload.references.map((r:any)=>r.id),evidence:{state:'verified'},usage:{responseVerified:true,settled:true,requestId:request}}};
     change(result);return result;
@@ -61,4 +65,31 @@ test('provisional image chunks are withheld until the RPC authenticates completi
   const client={imageSession:async()=>client,retain:()=>()=>{},rpc:async(...args:Parameters<GatewayClient['rpc']>)=>{const value=await original.rpc(...args);received();await gate;return value;}} as unknown as GatewayClient;
   const result=requestImage(client,{model:'model',prompt:'synthetic'}).then(value=>{returned=true;return value;});
   await ready;assert.equal(returned,false);finish();assert.equal((await result).sha256,digest);
+});
+test('image progress accepts valid queued wait estimates and rejects malformed queue frames', async () => {
+  for (const queuedFrame of [
+    { stage: 'queued', percent: 0, queue: { position: 2, estimatedWaitSeconds: 30 } },
+    { stage: 'queued', percent: 0, queue: { position: 10, estimatedWaitSeconds: 150 } },
+    { stage: 'queued', percent: 0, queue: { position: 11, estimatedWaitSeconds: 165 } },
+    { stage: 'queued', percent: 0, queue: { estimatedWaitSeconds: 15 } },
+    { stage: 'queued', percent: 0, queue: { position: 2 } },
+    { stage: 'queued', percent: 0 },
+  ] as ImageProgress[]) {
+    const events: ImageProgress[] = [];
+    const { client } = fixture(() => {}, 0, [queuedFrame, { stage: 'generating', percent: 25 }, { stage: 'finishing', percent: 99 }]);
+    await requestImage(client, { model: 'model', prompt: 'synthetic' }, p => events.push(p));
+    assert.deepEqual(events[0], queuedFrame);
+  }
+  for (const badFrames of [
+    [{ stage: 'queued', percent: 5 }],
+    [{ stage: 'queued', percent: 0, queue: {} as any }],
+    [{ stage: 'queued', percent: 0, queue: { position: 2, estimatedWaitSeconds: 0 } }],
+    [{ stage: 'queued', percent: 0, queue: { position: 2, estimatedWaitSeconds: -1 } }],
+    [{ stage: 'queued', percent: 0, queue: { position: 2, estimatedWaitSeconds: 1.5 } }],
+    [{ stage: 'generating', percent: 25, queue: { position: 1, estimatedWaitSeconds: 15 } }],
+    [{ stage: 'generating', percent: 25 }, { stage: 'generating', percent: 20 }],
+  ] as ImageProgress[][]) {
+    const { client } = fixture(() => {}, 0, badFrames);
+    await assert.rejects(requestImage(client, { model: 'model', prompt: 'synthetic' }));
+  }
 });

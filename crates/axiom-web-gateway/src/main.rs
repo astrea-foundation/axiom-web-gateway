@@ -1,3 +1,4 @@
+mod admission;
 mod attestation;
 mod chutes_image;
 mod durable;
@@ -219,7 +220,7 @@ async fn run() -> Result<()> {
         axiom_web_gateway_core::secure_client::SecureClientConfig::new(&config.backend_origin)?
             .build_shared_direct_config()?;
     let state = Arc::new(service::State {
-        slots: Arc::new(Semaphore::new(config.max_concurrency)),
+        slots: admission::ExecutionSlots::new(config.max_concurrency),
         proof_slots: Arc::new(Semaphore::new(2)),
         config: config.clone(),
         identity: Arc::clone(&identity),

@@ -9,8 +9,8 @@ import { ProofRefresh } from './proof.js';
 import { GatewayAccountError, GatewayBadRequestError, GatewayRestartedError, GatewaySessionError, GatewayStreamInterruptedError, sessionRejection } from './errors.js';
 import { SessionLifecycle } from './session-lifecycle.js';
 import type { VideoAspectRatio } from './video.js';
-export { GatewayAccountError, GatewaySessionError, GatewayRestartedError, GatewayRequestError, GatewayStreamInterruptedError, GatewayDurableResultReadyError } from './errors.js';
-export { requestImage, type GatewayImage, type ImageOptions, type ImageReference, type ImageProgress } from './image.js';
+export { GatewayAccountError, GatewaySessionError, GatewayRestartedError, GatewayRequestError, GatewayStreamInterruptedError, GatewayDurableResultReadyError, GatewayMediaPreparationError } from './errors.js';
+export { requestImage, type GatewayImage, type ImageOptions, type ImageReference, type ImageProgress, type ImageQueueEstimate } from './image.js';
 export { requestVideo, type DurableDelivery, type GatewayVideo, type VideoAspectRatio, type VideoOptions, type VideoProgress, type VideoQueueEstimate } from './video.js';
 export { DURABLE_JOB_PROTOCOL, generateDurableDeliveryKey, openDurableImageArtifact, openDurableVideoArtifact, type OpenDurableArtifactOptions } from './durable.js';
 export { type Frame } from './frames.js';
@@ -87,9 +87,9 @@ async function attest(options: GatewayOptions, signal?: AbortSignal, minimumSequ
 }
 
 const RPC_TIMEOUT_MS = 610_000;
-const IMAGE_QUEUE_TIMEOUT_MS = 850_000;
+const IMAGE_QUEUE_TIMEOUT_MS = 2_050_000;
 const VIDEO_TIMEOUT_MS = 850_000;
-const VIDEO_QUEUE_TIMEOUT_MS = 2_110_000;
+const VIDEO_QUEUE_TIMEOUT_MS = 4_510_000;
 const MIN_IMAGE_QUEUE_SESSION_SECONDS = 830;
 const MIN_VIDEO_QUEUE_SESSION_SECONDS = 600;
 const VIDEO_RATIOS: ReadonlySet<string> = new Set(['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3']);
