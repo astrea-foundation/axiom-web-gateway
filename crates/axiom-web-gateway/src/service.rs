@@ -53,7 +53,7 @@ pub struct State {
     pub active: Mutex<BTreeMap<(String, String), ActiveRequest>>,
     pub replays: Arc<crate::recovery::ReplayPool>,
     pub lease: Mutex<Option<Lease>>,
-    pub slots: Arc<Semaphore>,
+    pub(crate) slots: crate::admission::ExecutionSlots,
     pub proof_slots: Arc<Semaphore>,
     pub shutdown: CancellationToken,
 }
@@ -71,7 +71,7 @@ pub struct Session {
     key: BrowserKey,
     client: Arc<SecureClient>,
     relay_token_hash: String,
-    overflow_authority: Option<Zeroizing<String>>,
+    relay_authority: Zeroizing<String>,
     expires_at: u64,
     activity: Arc<Activity>,
     replays: Mutex<BTreeMap<String, u64>>,
@@ -590,7 +590,7 @@ async fn session(
             key,
             client,
             relay_token_hash: hex::encode(Sha256::digest(token.as_bytes())),
-            overflow_authority: state.chutes_images.as_ref().map(|_| Zeroizing::new(token.to_owned())),
+            relay_authority: Zeroizing::new(token.to_owned()),
             expires_at,
             activity: Activity::new(now()),
             replays: Mutex::new(BTreeMap::new()),
@@ -1300,9 +1300,13 @@ async fn reserve_media_execution(
 ) -> Result<(OwnedSemaphorePermit, Arc<crate::durable::MediaJob>)> {
     let permit = state
         .slots
-        .clone()
-        .try_acquire_owned()
-        .context(RequestPhase::Capacity)?;
+        .acquire(
+            &state.http,
+            &state.config.backend_origin,
+            &session.relay_authority,
+            cancellation,
+        )
+        .await;
     let active_key = (session.account.clone(), request_id.to_owned());
     let mut active = state.active.lock().await;
     ensure!(
@@ -1320,9 +1324,11 @@ async fn reserve_media_execution(
         } else {
             "CONCURRENT_IMAGE_LIMIT"
         };
-        return Err(anyhow::Error::new(AccountLimitRejection { code })
-        .context(RequestPhase::Capacity));
+        return Err(
+            anyhow::Error::new(AccountLimitRejection { code }).context(RequestPhase::Capacity)
+        );
     }
+    let permit = permit.context(RequestPhase::Capacity)?;
     let mut requests = session.requests.lock().await;
     requests.retain(|_, expiry| *expiry > now());
     ensure!(
@@ -2136,9 +2142,13 @@ async fn admit_execution(
 ) -> Result<OwnedSemaphorePermit> {
     let permit = state
         .slots
-        .clone()
-        .try_acquire_owned()
-        .context(RequestPhase::Capacity)?;
+        .acquire(
+            &state.http,
+            &state.config.backend_origin,
+            &session.relay_authority,
+            cancellation,
+        )
+        .await;
     let active_key = (session.account.clone(), request_id.to_owned());
     let mut active = state.active.lock().await;
     ensure!(
@@ -2151,9 +2161,12 @@ async fn admit_execution(
         .count()
         >= MAX_ACTIVE_REQUESTS_PER_ACCOUNT
     {
-        return Err(anyhow::Error::new(AccountLimitRejection { code: "CONCURRENT_CHAT_LIMIT" })
+        return Err(anyhow::Error::new(AccountLimitRejection {
+            code: "CONCURRENT_CHAT_LIMIT",
+        })
         .context(RequestPhase::Capacity));
     }
+    let permit = permit.context(RequestPhase::Capacity)?;
     let mut requests = session.requests.lock().await;
     requests.retain(|_, expiry| *expiry > now());
     ensure!(
@@ -2192,11 +2205,9 @@ async fn try_chutes_image(
     cancellation: &CancellationToken,
     progress: &mpsc::Sender<ImageGenerationProgress>,
 ) -> Result<Option<GeneratedImage>> {
-    let (Some(client), Some(authority), Some(size)) = (
-        &state.chutes_images,
-        &session.overflow_authority,
-        chutes_image::eligible_size(request),
-    ) else {
+    let authority = session.relay_authority.as_str();
+    let (Some(client), Some(size)) = (&state.chutes_images, chutes_image::eligible_size(request))
+    else {
         return Ok(None);
     };
     let start = now();
@@ -2525,7 +2536,7 @@ mod tests {
         );
     }
 
-    fn fixture_session(id: u8, account: &str, current: u64) -> Arc<Session> {
+    pub(super) fn fixture_session(id: u8, account: &str, current: u64) -> Arc<Session> {
         Arc::new(Session {
             id: format!("{id:064x}"),
             account: account.into(),
@@ -2543,7 +2554,7 @@ mod tests {
                 .unwrap(),
             ),
             relay_token_hash: "00".repeat(32),
-            overflow_authority: None,
+            relay_authority: Zeroizing::new(String::new()),
             expires_at: current + 900,
             activity: Activity::new(current),
             replays: Mutex::new(BTreeMap::new()),
@@ -2854,7 +2865,7 @@ mod failure_tests {
                 .unwrap(),
             ),
             relay_token_hash: "00".repeat(32),
-            overflow_authority: None,
+            relay_authority: Zeroizing::new(String::new()),
             expires_at: now() + 900,
             activity: Activity::new(now()),
             replays: Mutex::new(BTreeMap::new()),
@@ -2932,7 +2943,7 @@ mod failure_tests {
             active: Mutex::new(BTreeMap::new()),
             replays,
             lease: Mutex::new(None),
-            slots: Arc::new(Semaphore::new(4)),
+            slots: crate::admission::ExecutionSlots::new(4),
             proof_slots: Arc::new(Semaphore::new(2)),
             shutdown: CancellationToken::new(),
         })
@@ -2991,7 +3002,7 @@ mod failure_tests {
                 .unwrap(),
             ),
             relay_token_hash: "00".repeat(32),
-            overflow_authority: None,
+            relay_authority: Zeroizing::new(String::new()),
             expires_at: now() + 900,
             activity: Activity::new(now()),
             replays: Mutex::new(BTreeMap::new()),
@@ -3087,6 +3098,90 @@ mod failure_tests {
         assert!(account_limit_from_wire(br#"{"detail":{"code":"other"}}"#).is_none());
     }
 
+    async fn try_admit(
+        state: &State,
+        id: u8,
+        kind: &'static str,
+        relay: &str,
+    ) -> Result<OwnedSemaphorePermit> {
+        let mut session = super::tests::fixture_session(id, &format!("acct-{id}"), now());
+        Arc::get_mut(&mut session).unwrap().relay_authority = Zeroizing::new(relay.to_owned());
+        let request = format!("{id:032x}");
+        let cancel = CancellationToken::new();
+        if kind == "chat" {
+            let (mut out, _rx) = super::tests::output();
+            admit_execution(state, &session, &request, [id; 16], &cancel, &mut out).await
+        } else {
+            reserve_media_execution(
+                state,
+                &session,
+                &request,
+                [id; 16],
+                kind,
+                &cancel,
+                Duration::from_secs(2040),
+            )
+            .await
+            .map(|(permit, _)| permit)
+        }
+    }
+
+    #[tokio::test]
+    async fn free_saturation_preserves_paid_chat_image_and_video_admission() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let api = Router::new().route(
+            "/api/v1/web-gateway/admission",
+            get(move |headers: HeaderMap| async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                let paid = headers[header::AUTHORIZATION] == "Bearer paid";
+                Json(json!({"paid": paid}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        let mut state = test_state(
+            Arc::new(Identity::generate()),
+            Arc::new(crate::recovery::ReplayPool::default()),
+        );
+        let s = Arc::get_mut(&mut state).unwrap();
+        s.config.backend_origin = origin;
+        s.config.max_concurrency = 64;
+        s.slots = crate::admission::ExecutionSlots::new(s.config.max_concurrency);
+        let mut held = Vec::new();
+        for id in 0..48 {
+            let kind = match id {
+                0..30 => "image",
+                30..45 => "video",
+                _ => "chat",
+            };
+            held.push(try_admit(&state, id, kind, "free").await.unwrap());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        for kind in ["chat", "image", "video"] {
+            let err = try_admit(&state, 49, kind, "free").await.unwrap_err();
+            assert_eq!(request_failure(Some(&err), false)["stage"], "capacity");
+        }
+        assert_eq!(state.active.lock().await.len(), 48);
+        for id in 49..65 {
+            let kind = ["image", "video", "chat"][usize::from(id) % 3];
+            held.push(try_admit(&state, id, kind, "paid").await.unwrap());
+        }
+        assert_eq!(state.active.lock().await.len(), 64);
+        assert!(try_admit(&state, 65, "image", "paid").await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 19);
+        release_active(&state, "acct-64", &format!("{:032x}", 64), [64; 16]).await;
+        held.pop();
+        assert!(try_admit(&state, 66, "chat", "free").await.is_err());
+        let _paid = try_admit(&state, 66, "chat", "paid").await.unwrap();
+        release_active(&state, "acct-0", &format!("{:032x}", 0), [0; 16]).await;
+        drop(held.remove(0));
+        let _free = try_admit(&state, 67, "video", "free").await.unwrap();
+        server.abort();
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn gateway_admits_max_tier_active_concurrency_and_session_replays() {
@@ -3106,7 +3201,7 @@ mod failure_tests {
             active: Mutex::new(BTreeMap::new()),
             replays: Arc::new(crate::recovery::ReplayPool::new(16, 1024)),
             lease: Mutex::new(None),
-            slots: Arc::new(Semaphore::new(32)),
+            slots: crate::admission::ExecutionSlots::new(32),
             proof_slots: Arc::new(Semaphore::new(2)),
             shutdown: CancellationToken::new(),
         });
@@ -3127,7 +3222,7 @@ mod failure_tests {
                 .unwrap(),
             ),
             relay_token_hash: "00".repeat(32),
-            overflow_authority: None,
+            relay_authority: Zeroizing::new(String::new()),
             expires_at: now() + 900,
             activity: Activity::new(now()),
             replays: Mutex::new(BTreeMap::new()),

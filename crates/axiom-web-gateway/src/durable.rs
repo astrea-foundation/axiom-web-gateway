@@ -1288,7 +1288,7 @@ mod tests {
                 token: Zeroizing::new("axl_fixture_lease_01234567890123456789012345".into()),
                 expires_at: now() + 200,
             })),
-            slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            slots: crate::admission::ExecutionSlots::new(2),
             proof_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             shutdown: CancellationToken::new(),
         }
