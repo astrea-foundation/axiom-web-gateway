@@ -234,7 +234,7 @@ dependencies = [
 [[package]]
 name = "axiom-inference"
 version = "0.1.0"
-source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=a89af7cfad3586174c3830e278df8b39cd54518e#a89af7cfad3586174c3830e278df8b39cd54518e"
+source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=f3a46b6c51baac98839287a75ec55be543fb4d74#f3a46b6c51baac98839287a75ec55be543fb4d74"
 dependencies = [
  "base64 0.22.1",
  "schemars",
@@ -245,7 +245,7 @@ dependencies = [
 [[package]]
 name = "axiom-openai-compat"
 version = "0.1.0"
-source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=a89af7cfad3586174c3830e278df8b39cd54518e#a89af7cfad3586174c3830e278df8b39cd54518e"
+source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=f3a46b6c51baac98839287a75ec55be543fb4d74#f3a46b6c51baac98839287a75ec55be543fb4d74"
 dependencies = [
  "axiom-inference",
  "serde",
@@ -256,7 +256,7 @@ dependencies = [
 [[package]]
 name = "axiom-pool-client"
 version = "0.1.0"
-source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=a89af7cfad3586174c3830e278df8b39cd54518e#a89af7cfad3586174c3830e278df8b39cd54518e"
+source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=f3a46b6c51baac98839287a75ec55be543fb4d74#f3a46b6c51baac98839287a75ec55be543fb4d74"
 dependencies = [
  "anyhow",
  "axiom-pool-protocol",
@@ -279,7 +279,7 @@ dependencies = [
 [[package]]
 name = "axiom-pool-protocol"
 version = "0.1.0"
-source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=a89af7cfad3586174c3830e278df8b39cd54518e#a89af7cfad3586174c3830e278df8b39cd54518e"
+source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=f3a46b6c51baac98839287a75ec55be543fb4d74#f3a46b6c51baac98839287a75ec55be543fb4d74"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -303,7 +303,7 @@ dependencies = [
 [[package]]
 name = "axiom-secure-client"
 version = "0.1.0"
-source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=a89af7cfad3586174c3830e278df8b39cd54518e#a89af7cfad3586174c3830e278df8b39cd54518e"
+source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=f3a46b6c51baac98839287a75ec55be543fb4d74#f3a46b6c51baac98839287a75ec55be543fb4d74"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1244,9 +1244,9 @@ dependencies = [
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der 0.8.3",
  "digest 0.11.3",
@@ -2531,7 +2531,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a"
 dependencies = [
- "ecdsa 0.17.0",
+ "ecdsa 0.17.1",
  "elliptic-curve 0.14.3",
  "primefield",
  "primeorder 0.14.0",

@@ -19,9 +19,17 @@ cargo test -p axiom-web-gateway --locked -- --ignored
 sh scripts/build-container.sh
 ```
 
-The ignored interop test uses the published EHBP JavaScript implementation and
-our SDK transport against the Rust server composition. All fixtures are public
-synthetic data; tests introduce no plaintext inference listener. Policy tests
+The ignored interoperability tests use the published EHBP JavaScript
+implementation and the SDK transport against Rust. The upload test exchanges
+encrypted frames over subprocess pipes and checks the original bytes after
+binary upload, reuse, expiry and legacy fallback. It also checks cancellation.
+The concurrency test uses four synthetic sessions and the same shared upload
+mutex as the service. For local timings after building the SDK, run
+`cargo test --locked --release -p axiom-web-gateway upload_interop -- --ignored --test-threads=1 --nocapture`.
+These times cover upload admission through binding. They exclude network and
+provider latency. The normal suite checks NEAR preparation for eight to ten
+photos through continuation and inspection, including an extra 64 KiB of
+text with ten photos. All fixtures use synthetic data. Policy tests
 inject hardware facts only into an unexported test helper. Production verifiers
 always use the official embedded trust roots and never conformance trust overrides.
 
@@ -113,6 +121,28 @@ hashing, local TEE verification, worker/session ownership and authenticated stre
 completion are unchanged. Deploy the compatible platform relay first, then
 qualify a new measured gateway build before browser rollout. Updating this source
 pin alone does not change a running enclave or the browser's history planner.
+
+### Qualifying a larger NEAR chat budget
+
+The [Cloud API chat handler](https://github.com/nearai/cloud-api/blob/985241d41cfbaff5a642cf365d7029b76b3b4b92/crates/api/src/lib.rs#L844-L857)
+sets a 25 MiB ceiling. The [model proxy chat handler](https://github.com/nearai/inference-proxy/blob/452b779b2cd29a5a6453d92ba7cc1dd580e977de/src/routes/chat.rs#L45)
+uses a [configurable 10 MiB default](https://github.com/nearai/inference-proxy/blob/452b779b2cd29a5a6453d92ba7cc1dd580e977de/src/config.rs#L856-L857).
+The 50 MiB setting applies to image routes. Web chat keeps the pinned client's
+10 MiB NEAR budget. [Tinfoil's router](https://github.com/tinfoilsh/confidential-model-router/blob/13f871a16e5f93dddef14f82e3c9b6843b424db6/main.go#L41)
+has a separate 64 MiB body cap. The pinned Tinfoil adapter serializes against
+its configured relay bound and reserves space for EHBP framing.
+
+Before raising the NEAR budget, obtain an effective limit for the entire
+selected route, including all eligible model workers. Check current provider
+documentation and deployment evidence. Missing settings cannot establish
+a higher allowance. Qualify the intended allowance with synthetic media
+through the normal verified client and confirm authenticated completion
+and usage. Keep size results separate from any model context rejection.
+Never send customer media for qualification. Update the shared planner in
+its owning repository and repin the shared crates together. Rebuild the
+measured gateway before relying on a changed budget.
+
+### Media progress
 
 The shared client also accepts authenticated AstreaAI image-progress frames. The
 ordinary image API drains updates when its caller has no progress consumer, so

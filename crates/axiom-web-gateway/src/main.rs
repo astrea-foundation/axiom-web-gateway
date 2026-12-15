@@ -3,6 +3,7 @@ mod attestation;
 mod chutes_image;
 mod durable;
 mod lifecycle;
+mod previews;
 mod recovery;
 mod service;
 mod sessions;

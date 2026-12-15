@@ -1,3 +1,5 @@
+import { binaryEnvelope, chunkBytes, chunkPayload, ImageHandles, parseUpload, type BinaryChunk, type UploadBinding, type UploadFeatures } from './uploads.js';
+export type { UploadBinding } from './uploads.js';
 import { Identity } from 'ehbp';
 import { GatewayTransport } from './transport.js';
 import { prepareGatewayVerifier, verifyGateway } from './verifier.js';
@@ -103,6 +105,10 @@ function parseVideoAspectRatios(value: unknown, enabled: boolean): VideoAspectRa
 
 export class GatewayClient {
   readonly proof: VerifiedGateway;
+  private readonly imageHandles = new ImageHandles();
+  get activeImageTurns(): boolean { return this.uploadFeatures?.activeTurns === true; }
+  get reusesImages(): boolean { return this.uploadFeatures?.reuse === true; }
+  get adaptivePreviews(): boolean { return this.uploadFeatures?.previews === true; }
   readonly imageGeneration: boolean;
   readonly videoGeneration: boolean;
   readonly videoAspectRatios: readonly VideoAspectRatio[];
@@ -123,6 +129,7 @@ export class GatewayClient {
     videoAspectRatios: VideoAspectRatio[] = [],
     videoDurationSeconds?: number,
     durableJobs = false,
+    private readonly uploadFeatures: UploadFeatures = { binary: false, reuse: false, previews: false },
   ) {
     this.proof = proof;
     this.imageGeneration = imageGeneration;
@@ -138,7 +145,7 @@ export class GatewayClient {
 
   get available(): boolean { return this.lifecycle.available; }
   retain(): () => void { return this.lifecycle.retain(); }
-  close(): Promise<void> { return this.lifecycle.close(); }
+  close(): Promise<void> { return this.lifecycle.close().finally(() => this.imageHandles.clear()); }
   async imageSession(signal?: AbortSignal): Promise<GatewayClient> {
     if (this.longImageQueue && !this.canWaitForImage()) {
       return GatewayClient.connect({
@@ -157,6 +164,11 @@ export class GatewayClient {
       }, signal);
     }
     return this;
+  }
+
+  canReuseMediaSession(kind: 'image' | 'video', policyFloor: number): boolean {
+    return this.available && this.proof.policy_sequence >= policyFloor &&
+      (kind === 'image' ? !this.longImageQueue || this.canWaitForImage() : this.expires > now() + MIN_VIDEO_QUEUE_SESSION_SECONDS);
   }
 
   private canWaitForImage(): boolean {
@@ -224,7 +236,10 @@ export class GatewayClient {
         lifecycle !== undefined, value.data.stream_recovery === 1, value.data.image_queue === 1,
         value.data.image_generation === 1, videoEnabled,
         parseVideoAspectRatios(value.data.video_aspect_ratios, videoEnabled), videoDuration,
-        value.data.durable_jobs === 1);
+        value.data.durable_jobs === 1, {
+          binary: value.data.binary_upload === 1, reuse: value.data.image_reuse === 1,
+          previews: value.data.historical_previews === 1, activeTurns: value.data.active_image_turns === 1,
+        });
     } catch (error) {
       if (error instanceof GatewaySessionError) throw error;
       throw new GatewaySessionError('session_rejected', { cause: error });
@@ -240,36 +255,55 @@ export class GatewayClient {
   }
 
   /** Upload original bytes through attested EHBP; handles bind the session, model and next request. */
-  async upload(input: { bytes: Uint8Array; targetRequestId: string; model: string; kind: 'image' | 'file'; name: string; mimeType: string }, signal?: AbortSignal): Promise<string> {
+  async upload(input: { reuseImage?: boolean; bytes: Uint8Array; targetRequestId: string; model: string; kind: 'image' | 'file'; name: string; mimeType: string }, signal?: AbortSignal): Promise<string> {
     if (!input.bytes.length || input.bytes.length > (input.kind === 'image' ? 20 : 10) * 1024 * 1024) throw new Error('Attachment exceeds limit');
     const options = signal ? { signal } : {};
     const release = this.retain();
     try {
-      const result = await this.rpc({ op: 'upload_begin', upload: { target_request_id: input.targetRequestId, model: input.model, kind: input.kind, name: input.name, mime_type: input.mimeType, length: input.bytes.length, sha256: hex(sha256(input.bytes)) } }, undefined, options) as { upload_id?: string };
-      if (!/^[0-9a-f]{32}$/.test(result.upload_id ?? '')) throw new Error('Invalid upload handle');
-      const uploadId = result.upload_id!;
-      for (let offset = 0; offset < input.bytes.length; offset += 256 * 1024) {
-        const bytes = input.bytes.subarray(offset, offset + 256 * 1024);
-        let binary = '';
-        for (let at = 0; at < bytes.length; at += 16384) binary += String.fromCharCode(...bytes.subarray(at, at + 16384));
-        await this.rpc({ op: 'upload_chunk', upload_id: uploadId, offset, data: btoa(binary), final_chunk: offset + bytes.length === input.bytes.length }, undefined, options);
+      signal?.throwIfAborted();
+      const digest = hex(sha256(input.bytes));
+      const reuse = input.kind === 'image' && input.reuseImage === true && this.uploadFeatures?.reuse === true;
+      const key = JSON.stringify([input.model, input.mimeType, input.bytes.length, digest]);
+      const offered = reuse ? this.imageHandles.get(key) : undefined;
+      const result = await this.rpc({
+        op: 'upload_begin', ...(reuse && { reuse_image: true }), ...(offered && { image_handle: offered }),
+        upload: { target_request_id: input.targetRequestId, model: input.model, kind: input.kind, name: input.name,
+          mime_type: input.mimeType, length: input.bytes.length, sha256: digest },
+      }, undefined, options);
+      const { id: uploadId, reused, handle } = parseUpload(result, reuse, offered);
+      signal?.throwIfAborted();
+      if (!reused) for (let offset = 0; offset < input.bytes.length; offset += chunkBytes) {
+        const bytes = input.bytes.subarray(offset, offset + chunkBytes);
+        const metadata = { upload_id: uploadId, offset, final_chunk: offset + bytes.length === input.bytes.length };
+        if (this.uploadFeatures?.binary) {
+          await this.rpc({ op: 'upload_binary', ...metadata, bytes }, undefined, options);
+        } else {
+          let binary = '';
+          for (let at = 0; at < bytes.length; at += 16384) binary += String.fromCharCode(...bytes.subarray(at, at + 16384));
+          await this.rpc({ op: 'upload_chunk', ...metadata, data: btoa(binary) }, undefined, options);
+        }
+        signal?.throwIfAborted();
       }
+      if (handle) this.imageHandles.remember(key, handle);
       return uploadId;
     } catch (error) {
       await this.rpc({ op: 'upload_abort', target_request_id: input.targetRequestId }, () => {}, { signal: AbortSignal.timeout(5000) }).catch(() => {});
       throw error;
     } finally { release(); }
   }
-  async rpc(operation: { op: 'models' } | { op: 'infer'; request: Record<string, unknown>; uploads?: Array<{ upload_id: string; message_index: number }> } | { op: 'cancel'; target_request_id: string }
-    | { op: 'image_capabilities' } | { op: 'image'; model: string; prompt: string; references?: Array<{id:string;upload_id:string}>; dimensions?:{width:number;height:number}; aspect_ratio?:string; delivery?: { job_token: string; delivery_key_b64: string } }
+  async rpc(operation: { op: 'models' } | { op: 'infer'; request: Record<string, unknown>; uploads?: UploadBinding[]; active_turn_start?: number } | { op: 'cancel'; target_request_id: string }
+    | { op: 'image_capabilities' } | { op: 'image'; model: string; prompt: string; references?: Array<{id:string;upload_id:string}>; disable_chutes_overflow?: boolean; dimensions?:{width:number;height:number}; aspect_ratio?:string; delivery?: { job_token: string; delivery_key_b64: string } }
     | { op: 'video_capabilities' } | { op: 'video'; model: string; prompt: string; references: Array<{id:string;upload_id:string}>; opening_reference_index?: number; aspect_ratio?: VideoAspectRatio; duration_seconds?: number; video_queue?: boolean; delivery?: { job_token: string; delivery_key_b64: string } }
-    | { op: 'upload_begin'; upload: { target_request_id: string; model: string; kind: 'image' | 'file'; name: string; mime_type: string; length: number; sha256: string } }
+    | BinaryChunk
+    | { op: 'upload_begin'; reuse_image?: boolean; image_handle?: string; upload: { target_request_id: string; model: string; kind: 'image' | 'file'; name: string; mime_type: string; length: number; sha256: string } }
     | { op: 'upload_chunk'; upload_id: string; offset: number; data: string; final_chunk: boolean } | { op: 'upload_abort'; target_request_id: string },
     onProvisional: (frame: Frame) => void = () => {}, options: { signal?: AbortSignal; requestId?: string; onRecovery?: (attempt: number) => void; onResumeReset?: () => void } = {}): Promise<unknown> {
     const leave = this.lifecycle.enter();
     try {
       const requestId = options.requestId ?? random(16);
       const imageQueue = operation.op === 'image' && this.canWaitForImage();
+      // Queue admission belongs to the first operation. Recovery shares its deadline only.
+      const initial = imageQueue ? { ...operation, image_queue: true } : operation;
       const timeout = operation.op === 'video'
         ? (operation.video_queue ? VIDEO_QUEUE_TIMEOUT_MS : VIDEO_TIMEOUT_MS)
         : (imageQueue ? IMAGE_QUEUE_TIMEOUT_MS : RPC_TIMEOUT_MS);
@@ -306,10 +340,9 @@ export class GatewayClient {
           onProvisional(frame); acceptedDigest.update(bytes); seen = frame.sequence;
         };
         try {
-          const result = await this.requestRpc(attempt === 0 ? operation : { op: 'resume', target_request_id: requestId }, deliver,
+          const result = await this.requestRpc(attempt === 0 ? initial : { op: 'resume', target_request_id: requestId }, deliver,
             {
               signal,
-              imageQueue,
               requestId: attempt === 0 ? requestId : random(16),
               onResponse: () => { streamReachedServer = true; },
               ...(attempt ? { responseRequestId: requestId } : {}),
@@ -339,30 +372,27 @@ export class GatewayClient {
   }
 
   private async requestRpc(operation: Parameters<GatewayClient['rpc']>[0] | { op: 'heartbeat' | 'session_close' } | { op: 'resume'; target_request_id: string },
-    onProvisional: (frame: Frame) => void, options: { signal?: AbortSignal; requestId?: string; responseRequestId?: string; imageQueue?: boolean; onResponse?: () => void }): Promise<unknown> {
+    onProvisional: (frame: Frame) => void, options: { signal: AbortSignal; requestId?: string; responseRequestId?: string; onResponse?: () => void }): Promise<unknown> {
     const started = Date.now();
-    options.signal?.throwIfAborted();
-    let activeSignal: AbortSignal | undefined = options.signal;
+    const { signal } = options;
+    signal.throwIfAborted();
     try {
       if (this.expires <= now() || this.proof.policy_expires_at <= now()) throw new GatewaySessionError('session_expired');
       if (this.proof.evidence_expires_at <= now() + 30) {
-        await this.proofRefresh.refresh(options.signal);
+        await this.proofRefresh.refresh(signal);
       }
-      if (options.signal?.aborted) options.signal.throwIfAborted();
+      signal.throwIfAborted();
       if (this.expires <= now() || this.proof.policy_expires_at <= now() || this.proof.evidence_expires_at <= now()) throw new GatewaySessionError('session_expired');
       const requestId = options.requestId ?? random(16);
       if (!/^[0-9a-f]{32}$/.test(requestId)) throw new Error('Invalid request identity');
-      const payload = JSON.stringify({ request_id: requestId, ...operation, ...(options.imageQueue ? { image_queue: true } : {}) });
+      if (operation.op === 'upload_binary' && !this.uploadFeatures?.binary) throw new Error('Binary uploads unavailable');
+      const payload = operation.op === 'upload_binary' ? chunkPayload(requestId, operation) : JSON.stringify({ request_id: requestId, ...operation });
       if (encoder.encode(payload).length > 3 * 1024 * 1024) throw new Error('Gateway request exceeds limit');
       const proof = await GatewayClient.authorize(this.key, this.publicKey, this.session, this.options.gatewayOrigin + '/v1/rpc', this.proof.encryption_key, payload);
-      const timeout = operation.op === 'video'
-        ? (operation.video_queue ? VIDEO_QUEUE_TIMEOUT_MS : VIDEO_TIMEOUT_MS)
-        : (options.imageQueue ? IMAGE_QUEUE_TIMEOUT_MS : RPC_TIMEOUT_MS);
-      const signal = AbortSignal.any([AbortSignal.timeout(timeout), ...(options.signal ? [options.signal] : [])]);
-      activeSignal = signal;
       signal.throwIfAborted();
+      const envelope = JSON.stringify({ protocol: PROTOCOL, session_id: this.session, proof, payload });
       const response = await this.transport.request(this.options.gatewayOrigin + '/v1/rpc', {
-        method: 'POST', body: JSON.stringify({ protocol: PROTOCOL, session_id: this.session, proof, payload }),
+        method: 'POST', body: operation.op === 'upload_binary' ? binaryEnvelope(envelope, operation.bytes) : envelope,
         credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal,
       });
       signal.throwIfAborted();
@@ -381,9 +411,9 @@ export class GatewayClient {
     } catch (error) {
       // Buffered authenticated responses can finish after caller cancellation.
       // Cancellation must never be translated into permission to replay.
-      activeSignal?.throwIfAborted();
+      signal.throwIfAborted();
       if (error instanceof GatewayBadRequestError && this.proofRefresh) {
-        const probeSignal = AbortSignal.any([AbortSignal.timeout(15_000), ...(options.signal ? [options.signal] : [])]);
+        const probeSignal = AbortSignal.any([AbortSignal.timeout(15_000), signal]);
         let restarted = false;
         try {
           await this.proofRefresh.refresh(probeSignal);

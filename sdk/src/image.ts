@@ -1,3 +1,4 @@
+import { acquireMediaSession } from './media-session.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import type { GatewayClient } from './index.js';
 import { validateDurableDelivery, validQueueEstimate, type DurableDelivery, type VideoQueueEstimate } from './video.js';
@@ -13,6 +14,7 @@ export interface GatewayImage {
 }
 export interface ImageOptions {
   model: string; prompt: string; references?: ImageReference[];
+  disableChutesOverflow?: boolean;
   dimensions?: { width: number; height: number }; aspectRatio?: string;
   requestId?: string;
   delivery?: DurableDelivery;
@@ -90,16 +92,16 @@ export async function requestImage(client: GatewayClient, options: ImageOptions,
   const requestId = options.requestId ?? crypto.randomUUID().replaceAll('-','');
   if (!/^[0-9a-f]{32}$/.test(requestId)) throw new Error('Invalid request identity');
   const wireDelivery = options.delivery ? validateDurableDelivery(options.delivery) : undefined;
-  const imageSession = await client.imageSession(signal).catch(error => {
+  const { session: imageSession, releaseSession } = await acquireMediaSession(client, 'image', signal).catch(error => {
     if (wireDelivery && !signal?.aborted) throw new GatewayMediaPreparationError(error);
     throw error;
   });
-  if (wireDelivery && imageSession.durableJobs === false) {
-    throw new Error('Gateway does not support durable job delivery');
-  }
   let release: (() => void) | undefined;
   let started = false;
   try {
+    if (wireDelivery && imageSession.durableJobs === false) {
+      throw new Error('Gateway does not support durable job delivery');
+    }
     release = imageSession.retain();
     const bindings: Array<{ id: string; upload_id: string }> = [];
     for (const [i, reference] of references.entries()) {
@@ -109,6 +111,7 @@ export async function requestImage(client: GatewayClient, options: ImageOptions,
     const chunks: string[] = []; let length = 0; let previous: ImageProgress | undefined;
     started = true;
     const value = await imageSession.rpc({ op:'image', model:options.model, prompt:options.prompt, references:bindings,
+      ...(options.disableChutesOverflow ? { disable_chutes_overflow: true } : {}),
       ...(options.dimensions ? { dimensions:options.dimensions } : {}), ...(options.aspectRatio ? { aspect_ratio:options.aspectRatio } : {}),
       ...(wireDelivery ? { delivery: wireDelivery } : {}) }, frame=>{
       if (frame.kind === 'image_chunk') {
@@ -147,6 +150,6 @@ export async function requestImage(client: GatewayClient, options: ImageOptions,
     throw error;
   } finally {
     release?.();
-    if (imageSession !== client) void imageSession.close().catch(() => {});
+    releaseSession();
   }
 }
