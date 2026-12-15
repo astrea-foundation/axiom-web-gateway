@@ -14,6 +14,7 @@ export type UploadFeatures = {
   binary: boolean;
   reuse: boolean;
   previews: boolean;
+  activeTurns?: boolean;
 };
 
 const encoder = new TextEncoder();

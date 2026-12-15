@@ -106,6 +106,8 @@ function parseVideoAspectRatios(value: unknown, enabled: boolean): VideoAspectRa
 export class GatewayClient {
   readonly proof: VerifiedGateway;
   private readonly imageHandles = new ImageHandles();
+  get activeImageTurns(): boolean { return this.uploadFeatures?.activeTurns === true; }
+  get reusesImages(): boolean { return this.uploadFeatures?.reuse === true; }
   get adaptivePreviews(): boolean { return this.uploadFeatures?.previews === true; }
   readonly imageGeneration: boolean;
   readonly videoGeneration: boolean;
@@ -236,7 +238,7 @@ export class GatewayClient {
         parseVideoAspectRatios(value.data.video_aspect_ratios, videoEnabled), videoDuration,
         value.data.durable_jobs === 1, {
           binary: value.data.binary_upload === 1, reuse: value.data.image_reuse === 1,
-          previews: value.data.historical_previews === 1,
+          previews: value.data.historical_previews === 1, activeTurns: value.data.active_image_turns === 1,
         });
     } catch (error) {
       if (error instanceof GatewaySessionError) throw error;
@@ -289,7 +291,7 @@ export class GatewayClient {
       throw error;
     } finally { release(); }
   }
-  async rpc(operation: { op: 'models' } | { op: 'infer'; request: Record<string, unknown>; uploads?: UploadBinding[] } | { op: 'cancel'; target_request_id: string }
+  async rpc(operation: { op: 'models' } | { op: 'infer'; request: Record<string, unknown>; uploads?: UploadBinding[]; active_turn_start?: number } | { op: 'cancel'; target_request_id: string }
     | { op: 'image_capabilities' } | { op: 'image'; model: string; prompt: string; references?: Array<{id:string;upload_id:string}>; disable_chutes_overflow?: boolean; dimensions?:{width:number;height:number}; aspect_ratio?:string; delivery?: { job_token: string; delivery_key_b64: string } }
     | { op: 'video_capabilities' } | { op: 'video'; model: string; prompt: string; references: Array<{id:string;upload_id:string}>; opening_reference_index?: number; aspect_ratio?: VideoAspectRatio; duration_seconds?: number; video_queue?: boolean; delivery?: { job_token: string; delivery_key_b64: string } }
     | BinaryChunk

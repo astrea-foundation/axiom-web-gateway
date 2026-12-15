@@ -202,3 +202,15 @@ test('the client signs the exact chunk digest and sends only the binary tail to 
   await client.upload(chatImage);
   assert.equal(received,chatImage.bytes.length);
 });
+
+test('active turn sizing and image reuse are independent session features', () => {
+  const client: GatewayClient = Object.create(GatewayClient.prototype);
+  assert.equal(client.activeImageTurns, false);
+  assert.equal(client.reusesImages, false);
+  Object.assign(client, { uploadFeatures: { activeTurns: true, reuse: false } });
+  assert.equal(client.activeImageTurns, true);
+  assert.equal(client.reusesImages, false);
+  Object.assign(client, { uploadFeatures: { previews: true, reuse: true } });
+  assert.equal(client.activeImageTurns, false);
+  assert.equal(client.reusesImages, true);
+});
