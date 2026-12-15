@@ -95,7 +95,72 @@ struct Envelope {
     session_id: Option<String>,
     proof: String,
     payload: String,
+    #[serde(skip)]
+    binary: Option<Zeroizing<Vec<u8>>>,
 }
+
+impl Envelope {
+    fn decode(plaintext: &[u8]) -> Result<Self> {
+        let Some(frame) = plaintext.strip_prefix(b"AXUPLD01") else {
+            return Ok(serde_json::from_slice(plaintext)?);
+        };
+        let (length, rest) = frame
+            .split_at_checked(4)
+            .context("missing binary header length")?;
+        let length = usize::try_from(u32::from_be_bytes(length.try_into()?))?;
+        ensure!(length <= 16_384, "upload header too large");
+        let (header, raw) = rest
+            .split_at_checked(length)
+            .context("missing binary header")?;
+        ensure!(
+            (1..=crate::uploads::CHUNK).contains(&raw.len()),
+            "invalid binary chunk length"
+        );
+        let mut envelope: Self = serde_json::from_slice(header)?;
+        envelope.binary = Some(Zeroizing::new(raw.to_vec()));
+        Ok(envelope)
+    }
+    fn rpc_payload(&mut self) -> Result<RpcPayload> {
+        let mut rpc: RpcPayload = serde_json::from_str(&self.payload)?;
+        // The signed metadata contains the chunk digest. Only this operation
+        // may have a binary tail, and the digest covers the complete tail.
+        if let Operation::UploadBinary {
+            chunk_sha256, data, ..
+        } = &mut rpc.operation
+        {
+            let raw = self.binary.take().context("missing binary upload")?;
+            ensure!(
+                hex::encode(Sha256::digest(&*raw)) == *chunk_sha256,
+                "invalid upload digest"
+            );
+            *data = raw;
+        } else {
+            ensure!(self.binary.is_none(), "unexpected binary body");
+        }
+        Ok(rpc)
+    }
+}
+#[cfg(test)]
+pub(super) fn assert_binary_fixture(frame: &[u8]) {
+    let mut envelope = Envelope::decode(frame).unwrap();
+    assert_eq!(envelope.protocol, PROTOCOL);
+    let payload = envelope.rpc_payload().unwrap();
+    assert_eq!(payload.request_id, "11".repeat(16));
+    let Operation::UploadBinary {
+        data,
+        offset,
+        final_chunk,
+        upload_id,
+        ..
+    } = payload.operation
+    else {
+        panic!("expected binary upload")
+    };
+    assert_eq!(upload_id, "22".repeat(16));
+    assert!(final_chunk && offset == 0);
+    assert_eq!(&*data, &vec![241u8; crate::uploads::CHUNK]);
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SessionPayload {
@@ -152,9 +217,21 @@ enum Operation {
         request: Box<ChatCompletionRequest>,
         #[serde(default)]
         uploads: Vec<crate::uploads::Binding>,
+        active_turn_start: Option<usize>,
     },
     UploadBegin {
         upload: crate::uploads::Begin,
+        #[serde(default)]
+        reuse_image: bool,
+        image_handle: Option<String>,
+    },
+    UploadBinary {
+        upload_id: String,
+        offset: usize,
+        final_chunk: bool,
+        chunk_sha256: String,
+        #[serde(skip)]
+        data: Zeroizing<Vec<u8>>,
     },
     UploadChunk {
         upload_id: String,
@@ -249,6 +326,7 @@ fn admit_session(
             .map(|(id, _)| id.clone());
         let id = oldest.ok_or(SessionCapacity)?;
         sessions.remove(&id);
+        uploads.discard_session(&id);
     }
     ensure!(sessions.len() < maximum, SessionCapacity);
     sessions.insert(candidate.id.clone(), candidate);
@@ -515,7 +593,7 @@ fn open(state: &State, headers: &HeaderMap, body: &[u8]) -> Result<(Envelope, Re
         .context("encrypted request required")?
         .to_str()?;
     let (plaintext, reply) = state.identity.open(encapsulated, body)?;
-    let envelope: Envelope = serde_json::from_slice(&plaintext)?;
+    let envelope = Envelope::decode(&plaintext)?;
     ensure!(
         envelope.protocol == PROTOCOL
             && envelope.proof.len() <= 8192
@@ -534,7 +612,7 @@ async fn session(
         return rejected(StatusCode::BAD_REQUEST);
     };
     let result = async {
-        ensure!(envelope.session_id.is_none(), "invalid session request");
+        ensure!(envelope.session_id.is_none() && envelope.binary.is_none(), "invalid session request");
         let payload: SessionPayload = serde_json::from_str(&envelope.payload)?;
         ensure!(
             payload.grant.len() == 47 && payload.grant.starts_with("axw_"),
@@ -606,7 +684,7 @@ async fn session(
             "video_generation":u8::from(caps.video_generation),
             "video_aspect_ratios":caps.video_aspect_ratios,
             "video_duration_seconds":(caps.video_aspect_ratios.len() > 1).then_some(5u32),
-            "durable_jobs":1,
+            "durable_jobs":1,"binary_upload":1,"image_reuse":1,"historical_previews":1,"active_image_turns":1,
             "stream_recovery":1,"session_lifecycle":{"version":1,"heartbeat_interval_seconds":HEARTBEAT_SECONDS,"idle_timeout_seconds":IDLE_SECONDS}}))
     }
     .await;
@@ -637,30 +715,45 @@ fn encrypted_response(nonce: &str, body: Body) -> Response {
     response
 }
 
-async fn authorize_rpc(
-    state: &State,
-    envelope: &Envelope,
-) -> Result<(Arc<Session>, RpcPayload, crate::sessions::Use)> {
-    let id = envelope.session_id.as_ref().context("missing session")?;
-    let sessions = state.sessions.lock().await;
-    let session = sessions.get(id).cloned().context("unknown session")?;
-    let payload: RpcPayload = serde_json::from_str(&envelope.payload)?;
+fn validate_current_session(
+    sessions: &BTreeMap<String, Arc<Session>>,
+    session: &Arc<Session>,
+    operation: &Operation,
+) -> Result<()> {
+    ensure!(
+        sessions
+            .get(&session.id)
+            .is_some_and(|entry| Arc::ptr_eq(entry, session)),
+        "session replaced"
+    );
     ensure!(session.expires_at > now(), "session expired");
     ensure!(
         !session.activity.closing()
             || matches!(
-                payload.operation,
+                operation,
                 Operation::SessionClose | Operation::Cancel { .. }
             ),
         "session closed"
     );
-    // A pending upload remains usable after browser timer throttling. Its
-    // own hard lifetime and account/session bindings remain mandatory.
+    Ok(())
+}
+
+async fn authorize_rpc(
+    state: &State,
+    mut envelope: Envelope,
+) -> Result<(Arc<Session>, RpcPayload, crate::sessions::Use)> {
+    let payload = envelope.rpc_payload()?;
+    let id = envelope.session_id.as_ref().context("missing session")?;
+    let session = state
+        .sessions
+        .lock()
+        .await
+        .get(id)
+        .cloned()
+        .context("unknown session")?;
     ensure!(
-        !session.activity.expired(now(), session.expires_at)
-            || session.activity.busy()
-            || state.uploads.lock().await.has_session(id),
-        "session idle expired"
+        payload.request_id.len() == 32 && hex::decode(&payload.request_id)?.len() == 16,
+        "invalid request identity"
     );
     let proof = authorization::verify(
         &envelope.proof,
@@ -677,12 +770,21 @@ async fn authorize_rpc(
         replays.len() < 4096 && !replays.contains_key(&proof.jti),
         "request replay or capacity limit"
     );
+    let sessions = state.sessions.lock().await;
+    // Keep the upload exception under the original map -> uploads lock order.
+    ensure!(
+        !session.activity.expired(now(), session.expires_at)
+            || session.activity.busy()
+            || state.uploads.lock().await.has_session(id),
+        "session idle expired"
+    );
+    validate_current_session(&sessions, &session, &payload.operation)?;
+    ensure!(
+        proof.iat.saturating_add(60) >= now(),
+        "request proof expired"
+    );
     replays.insert(proof.jti, proof.iat + 91);
     drop(replays);
-    ensure!(
-        payload.request_id.len() == 32 && hex::decode(&payload.request_id)?.len() == 16,
-        "invalid request identity"
-    );
     session.activity.touch(now());
     let activity = session.activity.pin();
     drop(sessions);
@@ -697,7 +799,7 @@ async fn rpc(
     let Ok((envelope, reply)) = open(&state, &headers, &body) else {
         return rejected(StatusCode::BAD_REQUEST);
     };
-    let result = authorize_rpc(&state, &envelope).await;
+    let result = authorize_rpc(&state, envelope).await;
     let Ok((session, payload, activity)) = result else {
         let mut reply = reply;
         return match reply.frame(&json!({"success":false,"code":"authorization_failed"})) {
@@ -1111,18 +1213,55 @@ async fn execute(
             Ok(json!({"alive":true,"expires_at":session.expires_at}))
         }
         Operation::SessionClose => {
+            let _sessions = state.sessions.lock().await;
             session.activity.close();
+            state.uploads.lock().await.discard_session(&session.id);
             Ok(json!({"closed":true}))
         }
-        Operation::UploadBegin { upload } => {
-            let id = state.uploads.lock().await.begin(
+        Operation::UploadBegin {
+            upload,
+            reuse_image,
+            image_handle,
+        } => {
+            ensure!(!reuse_image || upload.kind == "image", "images only");
+            ensure!(
+                image_handle
+                    .as_ref()
+                    .is_none_or(|h| reuse_image && h.len() == 32 && hex::decode(h).is_ok()),
+                "invalid image handle"
+            );
+            let mut uploads = state.uploads.lock().await;
+            ensure!(!session.activity.closing(), "session closed");
+            let id = uploads.begin(
                 &session.account,
                 &session.id,
                 upload,
                 now(),
                 session.expires_at,
             )?;
+            if reuse_image {
+                let (handle, reused) = uploads.offer_image(&id, image_handle.as_deref())?;
+                return Ok(json!({"upload_id":id,"image_handle":handle,"reused":reused}));
+            }
             Ok(json!({"upload_id": id}))
+        }
+        Operation::UploadBinary {
+            upload_id,
+            offset,
+            data,
+            final_chunk,
+            ..
+        } => {
+            state.uploads.lock().await.append(
+                &session.account,
+                &session.id,
+                &upload_id,
+                offset,
+                &data,
+                final_chunk,
+                now(),
+            )?;
+            Ok(json!({"stored": true}))
         }
         Operation::UploadChunk {
             upload_id,
@@ -1178,9 +1317,13 @@ async fn execute(
         Operation::Cancel { target_request_id } => {
             cancel_owned(state, session, &target_request_id).await
         }
-        Operation::Infer { request, uploads } => {
+        Operation::Infer {
+            request,
+            uploads,
+            active_turn_start,
+        } => {
             let mut request = (*request).into_domain(CompatMode::Strict)?.request;
-            let _upload_capacity = state.uploads.lock().await.attach(
+            let attached = state.uploads.lock().await.attach(
                 &session.account,
                 &session.id,
                 &payload.request_id,
@@ -1199,7 +1342,9 @@ async fn execute(
             .await?;
             infer(
                 session,
-                &mut request,
+                request,
+                &attached.previews,
+                active_turn_start,
                 &payload.request_id,
                 cancellation,
                 output,
@@ -2125,9 +2270,8 @@ pub(crate) fn request_failure(error: Option<&anyhow::Error>, cancelled: bool) ->
         "code": code,
         "stage": error.and_then(|e| e.downcast_ref::<RequestPhase>()).map(ToString::to_string),
         "retry_at": retry_at,
-        // This code is emitted by the shared client only after an explicit
-        // authenticated provider rejection, clean EOF, and no generation.
-        // It does not make generic upstream invalid requests retry-safe.
+        // A measured local overflow before dispatch or an authenticated
+        // pre-generation provider rejection. Generic failures stay terminal.
         "pre_generation": !cancelled && secure.is_some_and(|e| e.code().as_str() == "CONTEXT_LENGTH_EXCEEDED"),
     })
 }
@@ -2301,9 +2445,70 @@ async fn try_chutes_image(
     )))
 }
 
+// The browser counts decoded uploads. Only the shared client knows the size
+// of NEAR's prepared, encrypted JSON. Measure it before opening an upstream
+// exchange so the browser can safely leave optional older pixels out.
+async fn prepare_vision_input(
+    client: &SecureClient,
+    model: &axiom_web_gateway_core::inference::ModelInfo,
+    request: InferenceRequest,
+    previews: &[crate::uploads::Preview],
+    active_turn_start: Option<usize>,
+    cancellation: &CancellationToken,
+) -> Result<InferenceRequest> {
+    use axiom_web_gateway_core::{
+        inference::ProviderFailureKind,
+        secure_client::{
+            NEAR_REQUEST_BUDGET_BYTES, SecureClientError, SecureErrorCode, near_request_bytes,
+        },
+    };
+    if !model.supports_images || !request.messages.iter().any(|m| !m.images.is_empty()) {
+        return Ok(request);
+    }
+    // Only NEAR has the lower, hex-expanded JSON budget. Tinfoil measures
+    // serialized EHBP input against its own relay limit in the pinned adapter.
+    // Direct owns its own image format and worker bounds.
+    if model.provider_id != "near" {
+        return Ok(request);
+    }
+    let mut prepared = if let Some(start) = active_turn_start {
+        ensure!(
+            request
+                .messages
+                .get(start)
+                .is_some_and(|m| m.role == axiom_web_gateway_core::inference::ChatRole::User)
+                && previews.iter().all(|p| p.message < start),
+            "invalid active image turn"
+        );
+        client
+            .prepare_turn_vision_request(model, request, start, cancellation)
+            .await?
+    } else {
+        client
+            .prepare_vision_request(model, request, cancellation)
+            .await?
+    };
+    if near_request_bytes(model, &prepared)? <= NEAR_REQUEST_BUDGET_BYTES {
+        return Ok(prepared);
+    }
+    prepared = crate::previews::fit_history(model, prepared, previews, cancellation).await?;
+    if near_request_bytes(model, &prepared)? > NEAR_REQUEST_BUDGET_BYTES {
+        return Err(SecureClientError::with_code(
+            ProviderFailureKind::InvalidRequest,
+            SecureErrorCode::ContextLengthExceeded,
+            "Prepared image context exceeds the provider request budget.",
+            false,
+        )
+        .into());
+    }
+    Ok(prepared)
+}
+
 async fn infer(
     session: &Session,
-    request: &mut InferenceRequest,
+    mut request: InferenceRequest,
+    previews: &[crate::uploads::Preview],
+    active_turn_start: Option<usize>,
     id: &str,
     cancellation: &CancellationToken,
     output: &mut Output,
@@ -2322,6 +2527,16 @@ async fn infer(
         .iter()
         .find(|m| m.id == request.model)
         .context(RequestPhase::ModelSelection)?;
+    let request = prepare_vision_input(
+        &session.client,
+        model,
+        request,
+        previews,
+        active_turn_start,
+        cancellation,
+    )
+    .await
+    .context(RequestPhase::RequestValidation)?;
     let policy = session
         .client
         .trust_policy(cancellation.clone())
@@ -2347,7 +2562,7 @@ async fn infer(
     let result = bridge(
         async {
             upstream
-                .stream(request.clone(), sender, cancellation.clone())
+                .stream(request, sender, cancellation.clone())
                 .await
                 .map_err(Into::into)
         },
@@ -2564,6 +2779,19 @@ mod tests {
     }
 
     #[test]
+    fn late_authorization_rejects_replacement_and_close() {
+        let session = fixture_session(1, "original", now());
+        let mut sessions = BTreeMap::from([(session.id.clone(), session.clone())]);
+        validate_current_session(&sessions, &session, &Operation::Heartbeat).unwrap();
+        sessions.insert(session.id.clone(), fixture_session(1, "other", now()));
+        assert!(validate_current_session(&sessions, &session, &Operation::Heartbeat).is_err());
+        sessions.insert(session.id.clone(), session.clone());
+        session.activity.close();
+        assert!(validate_current_session(&sessions, &session, &Operation::Heartbeat).is_err());
+        validate_current_session(&sessions, &session, &Operation::SessionClose).unwrap();
+    }
+
+    #[test]
     fn repeated_reload_admission_preserves_a_reply_and_its_pending_upload() {
         let current = now();
         let mut sessions = BTreeMap::new();
@@ -2771,6 +2999,236 @@ mod failure_tests {
         inference::ProviderFailureKind,
         secure_client::{SecureClientError, SecureErrorCode},
     };
+    pub(super) fn vision_fixture() -> (
+        SecureClient,
+        axiom_web_gateway_core::inference::ModelInfo,
+        InferenceRequest,
+    ) {
+        use axiom_web_gateway_core::inference::{ChatMessage, ChatRole, ImageContent, ModelInfo};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use image::{ExtendedColorType, ImageEncoder as _, codecs::png::PngEncoder};
+        use rand::{Rng, SeedableRng};
+
+        let client = SecureClient::new(
+            SecureClientConfig::new("https://fixture.invalid").unwrap(),
+            ApiCredential::new("fixture"),
+        )
+        .unwrap();
+        let model = ModelInfo {
+            id: "near:vision".into(),
+            provider_id: "near".into(),
+            upstream_model: "vision".into(),
+            supports_images: true,
+            ..Default::default()
+        };
+        let mut pixels = vec![0u8; 768 * 768 * 3];
+        rand::rngs::StdRng::seed_from_u64(221).fill(&mut pixels[..]);
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&pixels, 768, 768, ExtendedColorType::Rgb8)
+            .unwrap();
+        assert!(png.len() * 10 < 24 * 1024 * 1024);
+        let photo = ImageContent {
+            mime_type: "image/png".into(),
+            data: STANDARD.encode(png),
+        };
+        let mut older = ChatMessage::text(ChatRole::User, "Previous references");
+        older.images = vec![photo.clone(); 4];
+        let mut current = ChatMessage::text(ChatRole::User, "Compare new images");
+        current.images = vec![photo.clone(); 6];
+        let request = InferenceRequest::streaming(&model.id, vec![older, current], vec![]);
+        request.validate().unwrap();
+        (client, model, request)
+    }
+
+    #[tokio::test]
+    async fn active_turn_keeps_photos_through_an_inspection_and_continuation() {
+        for count in 8..=10 {
+            verify_active_turn(count).await;
+        }
+    }
+
+    async fn verify_active_turn(count: usize) {
+        use axiom_web_gateway_core::{
+            inference::{ChatMessage, ChatRole},
+            secure_client::{NEAR_REQUEST_BUDGET_BYTES, near_request_bytes},
+        };
+        let (client, model, mut request) = vision_fixture();
+        let cancel = CancellationToken::new();
+        let photo = request.messages[0].images[0].clone();
+        request.messages[0].images.clear();
+        request.messages[1].images = vec![photo.clone(); count];
+        let first = prepare_vision_input(&client, &model, request.clone(), &[], Some(1), &cancel)
+            .await
+            .unwrap();
+        request.messages.push(ChatMessage::text(
+            ChatRole::Assistant,
+            "I will inspect the old photo.",
+        ));
+        request
+            .messages
+            .push(ChatMessage::text(ChatRole::User, "Continue."));
+        let follow = prepare_vision_input(&client, &model, request.clone(), &[], Some(1), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(first.messages[1].images, follow.messages[1].images);
+        let mut view = ChatMessage::text(ChatRole::User, "Earlier photograph");
+        view.images.push(photo);
+        request.messages.push(view);
+        let inspected =
+            prepare_vision_input(&client, &model, request.clone(), &[], Some(1), &cancel)
+                .await
+                .unwrap();
+        assert_eq!(inspected.messages[1].images.len(), count);
+        assert_eq!(inspected.messages[4].images.len(), 1);
+        let sizes = [&first, &follow, &inspected].map(|r| near_request_bytes(&model, r).unwrap());
+        assert!(sizes.iter().all(|size| *size <= NEAR_REQUEST_BUDGET_BYTES));
+        println!("{count} photos, NEAR bytes for initial, continuation and inspection {sizes:?}");
+        if count == 10 {
+            let mut longer = request.clone();
+            longer.messages[1].content.push_str(&"x".repeat(64 * 1024));
+            let padded = prepare_vision_input(&client, &model, longer, &[], Some(1), &cancel)
+                .await
+                .unwrap();
+            assert_eq!(padded.messages[1].images.len(), count);
+            assert_eq!(padded.messages[4].images.len(), 1);
+            assert!(near_request_bytes(&model, &padded).unwrap() <= NEAR_REQUEST_BUDGET_BYTES);
+        }
+        let protected = [crate::uploads::Preview {
+            message: 1,
+            image: 0,
+            rank: 0,
+        }];
+        assert!(
+            prepare_vision_input(&client, &model, request, &protected, Some(1), &cancel)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn near_adapts_only_optional_previews_under_byte_pressure() {
+        use axiom_web_gateway_core::{
+            inference::ModelInfo,
+            secure_client::{NEAR_REQUEST_BUDGET_BYTES, near_request_bytes},
+        };
+        let (client, model, request) = vision_fixture();
+        let cancel = CancellationToken::new();
+        let photo = request.messages[0].images[0].clone();
+        let previews = (0..4u16)
+            .map(|rank| crate::uploads::Preview {
+                message: 0,
+                image: usize::from(rank),
+                rank,
+            })
+            .collect::<Vec<_>>();
+        let normal = client
+            .prepare_vision_request(&model, request.clone(), &cancel)
+            .await
+            .unwrap();
+        let before = near_request_bytes(&model, &normal).unwrap();
+        let adaptive =
+            prepare_vision_input(&client, &model, request.clone(), &previews, None, &cancel)
+                .await
+                .unwrap();
+        let after = near_request_bytes(&model, &adaptive).unwrap();
+        println!("NEAR preflight, four historical and six current: {before} -> {after} bytes");
+        assert!(before > NEAR_REQUEST_BUDGET_BYTES && after <= NEAR_REQUEST_BUDGET_BYTES);
+        assert_eq!(adaptive.messages[0].images.len(), 4);
+        assert_eq!(adaptive.messages[1].images, normal.messages[1].images);
+        assert_eq!(adaptive.messages[0].content, normal.messages[0].content);
+        assert!(
+            adaptive.messages[0].images[3].data.len() < normal.messages[0].images[3].data.len()
+        );
+        let again = client
+            .prepare_vision_request(&model, adaptive.clone(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(again.messages[0].images, adaptive.messages[0].images);
+
+        // These adapters use different encodings and their own hard limits.
+        for provider in ["tinfoil", "axiom-direct"] {
+            let other = ModelInfo {
+                provider_id: provider.into(),
+                ..model.clone()
+            };
+            let unchanged =
+                prepare_vision_input(&client, &other, request.clone(), &previews, None, &cancel)
+                    .await
+                    .unwrap();
+            assert_eq!(unchanged.messages[0].images, request.messages[0].images);
+            assert_eq!(unchanged.messages[1].images, request.messages[1].images);
+        }
+        let mut fits = request.clone();
+        fits.messages[1].images.truncate(1);
+        let retained = prepare_vision_input(&client, &model, fits, &previews, None, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(retained.messages[0].images, normal.messages[0].images);
+        let mut missing_space = request.clone();
+        missing_space.messages[0].images = vec![photo.clone(); 9];
+        let bad_rank = [crate::uploads::Preview {
+            message: 1,
+            image: 0,
+            rank: 0,
+        }];
+        assert!(
+            prepare_vision_input(&client, &model, missing_space, &bad_rank, None, &cancel)
+                .await
+                .is_err()
+        );
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        assert!(
+            crate::previews::fit_history(&model, normal, &previews, &stopped)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn near_mixed_image_overflow_is_recoverable_before_dispatch() {
+        use axiom_web_gateway_core::secure_client::{
+            NEAR_REQUEST_BUDGET_BYTES, near_request_bytes,
+        };
+        let (client, model, mut request) = vision_fixture();
+        let photo = request.messages[0].images[0].clone();
+        let cancel = CancellationToken::new();
+        let rejected = prepare_vision_input(&client, &model, request.clone(), &[], None, &cancel)
+            .await
+            .context(RequestPhase::RequestValidation)
+            .unwrap_err();
+        let terminal = request_failure(Some(&rejected), false);
+        assert_eq!(terminal["stage"], "request_validation");
+        assert_eq!(terminal["code"], "CONTEXT_LENGTH_EXCEEDED");
+        assert_eq!(terminal["pre_generation"], true);
+        assert_eq!(
+            request_failure(Some(&rejected), true)["pre_generation"],
+            false
+        );
+
+        request.messages[0].images.clear();
+        let smaller = prepare_vision_input(&client, &model, request.clone(), &[], None, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(smaller.messages[1].images.len(), 6);
+        assert!(near_request_bytes(&model, &smaller).unwrap() <= NEAR_REQUEST_BUDGET_BYTES);
+
+        // The same number of fresh images has its own preparation policy.
+        request.messages.remove(0);
+        request.messages[0].images = vec![photo; 10];
+        let fresh = prepare_vision_input(&client, &model, request, &[], None, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(fresh.messages[0].images.len(), 10);
+        assert!(near_request_bytes(&model, &fresh).unwrap() <= NEAR_REQUEST_BUDGET_BYTES);
+        let second = client
+            .prepare_vision_request(&model, fresh.clone(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(second.messages[0].images, fresh.messages[0].images);
+    }
+
     #[test]
     fn encrypted_failure_metadata_never_echoes_errors_or_payload_text() {
         let error = anyhow::anyhow!("private prompt and credentials")
@@ -3431,3 +3889,6 @@ mod failure_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod upload_interop;

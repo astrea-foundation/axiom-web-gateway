@@ -1,3 +1,4 @@
+import { acquireMediaSession } from './media-session.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import type { GatewayClient } from './index.js';
 import type { ImageReference } from './image.js';
@@ -159,16 +160,16 @@ export async function requestVideo(
     throw new Error('Invalid request identity');
   }
   const wireDelivery = options.delivery ? validateDurableDelivery(options.delivery) : undefined;
-  const videoSession = await client.videoSession(signal).catch(error => {
+  const { session: videoSession, releaseSession } = await acquireMediaSession(client, 'video', signal).catch(error => {
     if (wireDelivery && !signal?.aborted) throw new GatewayMediaPreparationError(error);
     throw error;
   });
-  if (wireDelivery && videoSession.durableJobs === false) {
-    throw new Error('Gateway does not support durable job delivery');
-  }
   let release: (() => void) | undefined;
   let started = false;
   try {
+    if (wireDelivery && videoSession.durableJobs === false) {
+      throw new Error('Gateway does not support durable job delivery');
+    }
     release = videoSession.retain();
     const bindings: Array<{ id: string; upload_id: string }> = [];
     for (const [i, reference] of references.entries()) {
@@ -235,6 +236,6 @@ export async function requestVideo(
     throw error;
   } finally {
     release?.();
-    if (videoSession !== client) void videoSession.close().catch(() => {});
+    releaseSession();
   }
 }

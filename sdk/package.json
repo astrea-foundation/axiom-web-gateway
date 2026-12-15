@@ -1,6 +1,6 @@
 {
   "name": "@axiom/web-gateway",
-  "version": "0.2.15",
+  "version": "0.2.18",
   "private": true,
   "type": "module",
   "files": ["dist"],

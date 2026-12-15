@@ -93,3 +93,15 @@ test('image progress accepts valid queued wait estimates and rejects malformed q
     await assert.rejects(requestImage(client, { model: 'model', prompt: 'synthetic' }));
   }
 });
+
+test('only strict requests send the Chutes opt-out', async () => {
+  for (const strict of [false, true]) {
+    const { client } = fixture();
+    const rpc = client.rpc;
+    client.rpc = async (payload, ...rest) => {
+      if (payload.op === 'image') assert.equal(payload.disable_chutes_overflow, strict || undefined);
+      return rpc(payload, ...rest);
+    };
+    await requestImage(client, { model: 'm', prompt: 'test', disableChutesOverflow: strict });
+  }
+});
