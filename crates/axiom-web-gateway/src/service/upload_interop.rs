@@ -212,7 +212,7 @@ impl Peer {
             assert_eq!(attached.previews[0].rank, 0);
             self.clock += 61; // A reuse hit must not extend the original deadline.
         } else {
-            assert!(attached.previews.is_empty());
+            assert_eq!(attached.previews, []);
         }
     }
 }
