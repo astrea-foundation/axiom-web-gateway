@@ -178,25 +178,31 @@ mod tests {
             .spawn()
             .unwrap();
         let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-        let (plaintext, mut reply) = identity
-            .open(
-                request["encapsulated"].as_str().unwrap(),
-                &hex::decode(request["body"].as_str().unwrap()).unwrap(),
+        for binary in [false, true] {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let (plaintext, mut reply) = identity
+                .open(
+                    request["encapsulated"].as_str().unwrap(),
+                    &hex::decode(request["body"].as_str().unwrap()).unwrap(),
+                )
+                .unwrap();
+            if binary {
+                crate::service::assert_binary_fixture(&plaintext);
+            } else {
+                assert_eq!(plaintext.as_slice(), b"public interoperability fixture");
+            }
+            let frame = reply
+                .frame(&serde_json::json!({"interoperable":true}))
+                .unwrap();
+            writeln!(
+                child.stdin.as_mut().unwrap(),
+                "{}",
+                serde_json::json!({"nonce":reply.nonce_hex,"body":hex::encode(frame)})
             )
             .unwrap();
-        assert_eq!(plaintext.as_slice(), b"public interoperability fixture");
-        let frame = reply
-            .frame(&serde_json::json!({"interoperable":true}))
-            .unwrap();
-        writeln!(
-            child.stdin.as_mut().unwrap(),
-            "{}",
-            serde_json::json!({"nonce":reply.nonce_hex,"body":hex::encode(frame)})
-        )
-        .unwrap();
+        }
         assert!(child.wait().unwrap().success());
     }
 

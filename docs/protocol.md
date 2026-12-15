@@ -118,34 +118,63 @@ have distinct SDK error types; they are not reported as TEE rejection. RPC
 admission errors remain failures even when delivered over successful HTTP/EHBP.
 
 Inference emits an authenticated `accepted` event after validated admission and
-ownership registration. This acknowledges the user message, not a verified
-reply. Admitted request IDs cannot be reused in the same session. Cancellation
+ownership registration. The image size check can still reject the input before
+generation. Browser queues keep the original upload editable through that check.
+Admitted request IDs cannot be reused in the same session. Cancellation
 is idempotent for that session's admitted requests when completion races the
 cancel; unknown or other-account targets still fail.
 
 ## Original-file uploads
 
-SDK 0.2 adds `upload_begin`, `upload_chunk` and `upload_abort` through the same
-freshly attested EHBP/DPoP RPC. Begin binds the original byte length, SHA256,
-filename, MIME, kind, model and future inference request ID. Chunks contain at
-most 256 KiB of canonical base64-decoded bytes, require the exact next offset,
-and seal only at the declared length with a matching digest. Images retain the
-native 5 MiB limit; supported files retain 10 MiB. No extraction or OCR occurs.
+SDK 0.2.18 negotiates four independent session capabilities in the authenticated
+session response. A value of 1 enables the named feature. Older clients can keep
+using JSON chunks. New clients use the existing format when a capability is
+absent. An error during a transfer never switches formats or replays inference.
 
-Handles bind account, browser session, model and request. `infer.uploads` binds
-each single-use sealed handle to a user-message index. Domain and provider
-capability validation remain authoritative. A handle cannot attach to another
-account/session/request/model, a non-user message or an expired session.
-Assembly remains in protected enclave memory, with 64 handles/64 MiB reserved
-per account and 256 MiB globally. Global reservations remain held during
-inference, not just upload assembly. Handles expire after at most five minutes
-or session expiry; a ten-second sweep drops expired buffers. Abort and shutdown
-also release reservations; original byte buffers are zeroized on drop.
+* `binary_upload` enables `upload_binary`. One encrypted EHBP frame contains
+  the eight ASCII bytes `AXUPLD01`, the unsigned four-byte big-endian header
+  length, the ordinary UTF-8 JSON envelope (at most 16 KiB), and 1–262,144 raw
+  bytes. Its signed payload includes the request ID, operation, upload ID,
+  offset, final flag and `chunk_sha256`, the lowercase hex SHA-256 of that tail.
+  The receiver checks the digest and permits a tail only for this operation.
+  The original `upload_chunk` carries canonical Base64 for the same byte limit.
+* `image_reuse` lets chat images opt in through `reuse_image: true` on
+  `upload_begin`. The browser can offer an opaque `image_handle` alongside
+  the normal upload metadata. A hit returns `reused: true` and a fresh sealed
+  upload ID. A miss returns `reused: false`, a fresh handle and an empty upload
+  to fill. No second inference or new provider request is involved.
+* `historical_previews` allows an optional `preview_rank` on image bindings.
+  Higher ranks can lose detail first. See the request validation rules below.
+* `active_image_turns` allows `infer.active_turn_start` for NEAR vision.
+  It is the zero-based index of the current user request in the final message
+  array, including system rows. Inspection results and continuation notes
+  leave this index unchanged. The index must point to a user row and all
+  ranked previews must precede it. The field stays outside provider JSON.
 
-The browser stores original files inside its encrypted vault and uploads the
-required history files again for each new inference request. It never sends
-files to the ordinary account API or edge storage. Transport limits still apply
-to each RPC. Failed or unsupported uploads do not fall back to prompt text.
+Both chunk formats require the exact next offset. Only a final chunk at the
+declared length with the declared SHA-256 seals an upload. The gateway accepts
+images up to 20 MiB and supported files up to 10 MiB. Limits are 64 pending
+handles and 128 MiB per account, with a 256 MiB global reservation pool held
+through inference. Upload IDs expire within five minutes or at session expiry.
+Each `infer.uploads` entry consumes one sealed ID bound to the account, browser
+session, model, request and a user-message position. The gateway rechecks domain
+and provider capabilities. No extraction or OCR occurs.
+
+Image handles are distinct from those single-use IDs. When an opted-in chat
+image is attached, the gateway can retain an AES-256-GCM encrypted copy in
+enclave memory. It checks account, session, model, digest, MIME type and length
+on reuse. Each copy has its own random key and nonce, with the handle bound as
+authenticated data. The key and retained buffer are zeroized on drop. A handle
+expires at the original upload deadline. A hit never refreshes that deadline.
+The cache holds up to 16 images or 24 MiB per session and 256 images or 64 MiB
+globally, charged against the same upload capacity. Active uploads can evict
+copies. An idle cache cannot keep a session alive. Close, eviction and expiry
+release its entries. Aborting a request discards its pending IDs only.
+
+The browser keeps originals in its encrypted vault. The client retains up to
+16 opaque image handles per verified session in memory. Files and generation
+references retain the original upload flow. The ordinary account API and edge
+never receive plaintext media. Unsupported media stays unavailable.
 
 Response frames bind protocol, request ID, ordered sequence, kind and data. Each
 frame is AEAD-authenticated. Deltas are provisional until encrypted terminal
@@ -285,10 +314,27 @@ codes and phases, after transcript and EOF authentication; provider error text,
 prompts, credentials and image bytes never enter diagnostics. The SDK does not
 automatically replay failed requests.
 
-An explicit provider context rejection may expose the finite code
-`CONTEXT_LENGTH_EXCEEDED` and `pre_generation:true`. The shared provider client
-classifies only an authenticated rejection before any completion event and
-after clean provider EOF. Ordinary HTTP errors, relay diagnostics, generic
+The gateway can return `CONTEXT_LENGTH_EXCEEDED` with `pre_generation:true`
+in two cases. During `request_validation`, it prepares NEAR vision copies
+using the pinned client. With an active turn index, the client shares the
+image allowance across the current request and all later visual results,
+reserving space for system instructions, tool calls and continuation text.
+It retains smaller copies that fit their share. Clients without the new field
+keep the previous last-row behavior. The gateway then measures the entire
+encrypted request with `near_request_bytes`. Above 10 MiB, it tries lower-priority
+historical previews at 7/8, 3/4 and 1/2 of the prepared width and height.
+Each attempt starts with the same prepared copy, skips candidates below
+384 × 384 pixels in area and keeps only smaller encodings. The gateway
+remeasures after each change and stops once the request fits. Current user
+input, active inspections and specifically named comparisons receive no
+historical preview rank. The gateway excludes the latest user message independently.
+If the result still exceeds 10 MiB, the browser can omit optional older pixels
+and resend before any upstream exchange. Tinfoil retains its own serialized
+EHBP budget and Direct retains its native worker limits. The browser's decoded upload
+limit and the gateway's separate 16 MiB chat reply limit still apply.
+During `upstream_exchange`, the shared provider client classifies only an
+authenticated rejection before any completion event and after clean
+provider EOF. Ordinary HTTP errors, relay diagnostics, generic
 `INVALID_REQUEST` failures and ambiguous disconnects grant no replay permission.
 The SDK exposes `GatewayRequestError.preGeneration` only after gateway terminal
 transcript binding and authenticated EOF, in `request_validation` or
