@@ -159,6 +159,11 @@ export class GatewayClient {
     return this;
   }
 
+  canReuseMediaSession(kind: 'image' | 'video', policyFloor: number): boolean {
+    return this.available && this.proof.policy_sequence >= policyFloor &&
+      (kind === 'image' ? !this.longImageQueue || this.canWaitForImage() : this.expires > now() + MIN_VIDEO_QUEUE_SESSION_SECONDS);
+  }
+
   private canWaitForImage(): boolean {
     return this.longImageQueue && this.expires > now() + MIN_IMAGE_QUEUE_SESSION_SECONDS;
   }
@@ -261,7 +266,7 @@ export class GatewayClient {
     } finally { release(); }
   }
   async rpc(operation: { op: 'models' } | { op: 'infer'; request: Record<string, unknown>; uploads?: Array<{ upload_id: string; message_index: number }> } | { op: 'cancel'; target_request_id: string }
-    | { op: 'image_capabilities' } | { op: 'image'; model: string; prompt: string; references?: Array<{id:string;upload_id:string}>; dimensions?:{width:number;height:number}; aspect_ratio?:string; delivery?: { job_token: string; delivery_key_b64: string } }
+    | { op: 'image_capabilities' } | { op: 'image'; model: string; prompt: string; references?: Array<{id:string;upload_id:string}>; disable_chutes_overflow?: boolean; dimensions?:{width:number;height:number}; aspect_ratio?:string; delivery?: { job_token: string; delivery_key_b64: string } }
     | { op: 'video_capabilities' } | { op: 'video'; model: string; prompt: string; references: Array<{id:string;upload_id:string}>; opening_reference_index?: number; aspect_ratio?: VideoAspectRatio; duration_seconds?: number; video_queue?: boolean; delivery?: { job_token: string; delivery_key_b64: string } }
     | { op: 'upload_begin'; upload: { target_request_id: string; model: string; kind: 'image' | 'file'; name: string; mime_type: string; length: number; sha256: string } }
     | { op: 'upload_chunk'; upload_id: string; offset: number; data: string; final_chunk: boolean } | { op: 'upload_abort'; target_request_id: string },
@@ -270,6 +275,8 @@ export class GatewayClient {
     try {
       const requestId = options.requestId ?? random(16);
       const imageQueue = operation.op === 'image' && this.canWaitForImage();
+      // Queue admission belongs to the first operation. Recovery shares its deadline only.
+      const initial = imageQueue ? { ...operation, image_queue: true } : operation;
       const timeout = operation.op === 'video'
         ? (operation.video_queue ? VIDEO_QUEUE_TIMEOUT_MS : VIDEO_TIMEOUT_MS)
         : (imageQueue ? IMAGE_QUEUE_TIMEOUT_MS : RPC_TIMEOUT_MS);
@@ -306,10 +313,9 @@ export class GatewayClient {
           onProvisional(frame); acceptedDigest.update(bytes); seen = frame.sequence;
         };
         try {
-          const result = await this.requestRpc(attempt === 0 ? operation : { op: 'resume', target_request_id: requestId }, deliver,
+          const result = await this.requestRpc(attempt === 0 ? initial : { op: 'resume', target_request_id: requestId }, deliver,
             {
               signal,
-              imageQueue,
               requestId: attempt === 0 ? requestId : random(16),
               onResponse: () => { streamReachedServer = true; },
               ...(attempt ? { responseRequestId: requestId } : {}),
@@ -339,27 +345,22 @@ export class GatewayClient {
   }
 
   private async requestRpc(operation: Parameters<GatewayClient['rpc']>[0] | { op: 'heartbeat' | 'session_close' } | { op: 'resume'; target_request_id: string },
-    onProvisional: (frame: Frame) => void, options: { signal?: AbortSignal; requestId?: string; responseRequestId?: string; imageQueue?: boolean; onResponse?: () => void }): Promise<unknown> {
+    onProvisional: (frame: Frame) => void, options: { signal: AbortSignal; requestId?: string; responseRequestId?: string; onResponse?: () => void }): Promise<unknown> {
     const started = Date.now();
-    options.signal?.throwIfAborted();
-    let activeSignal: AbortSignal | undefined = options.signal;
+    const { signal } = options;
+    signal.throwIfAborted();
     try {
       if (this.expires <= now() || this.proof.policy_expires_at <= now()) throw new GatewaySessionError('session_expired');
       if (this.proof.evidence_expires_at <= now() + 30) {
-        await this.proofRefresh.refresh(options.signal);
+        await this.proofRefresh.refresh(signal);
       }
-      if (options.signal?.aborted) options.signal.throwIfAborted();
+      signal.throwIfAborted();
       if (this.expires <= now() || this.proof.policy_expires_at <= now() || this.proof.evidence_expires_at <= now()) throw new GatewaySessionError('session_expired');
       const requestId = options.requestId ?? random(16);
       if (!/^[0-9a-f]{32}$/.test(requestId)) throw new Error('Invalid request identity');
-      const payload = JSON.stringify({ request_id: requestId, ...operation, ...(options.imageQueue ? { image_queue: true } : {}) });
+      const payload = JSON.stringify({ request_id: requestId, ...operation });
       if (encoder.encode(payload).length > 3 * 1024 * 1024) throw new Error('Gateway request exceeds limit');
       const proof = await GatewayClient.authorize(this.key, this.publicKey, this.session, this.options.gatewayOrigin + '/v1/rpc', this.proof.encryption_key, payload);
-      const timeout = operation.op === 'video'
-        ? (operation.video_queue ? VIDEO_QUEUE_TIMEOUT_MS : VIDEO_TIMEOUT_MS)
-        : (options.imageQueue ? IMAGE_QUEUE_TIMEOUT_MS : RPC_TIMEOUT_MS);
-      const signal = AbortSignal.any([AbortSignal.timeout(timeout), ...(options.signal ? [options.signal] : [])]);
-      activeSignal = signal;
       signal.throwIfAborted();
       const response = await this.transport.request(this.options.gatewayOrigin + '/v1/rpc', {
         method: 'POST', body: JSON.stringify({ protocol: PROTOCOL, session_id: this.session, proof, payload }),
@@ -381,9 +382,9 @@ export class GatewayClient {
     } catch (error) {
       // Buffered authenticated responses can finish after caller cancellation.
       // Cancellation must never be translated into permission to replay.
-      activeSignal?.throwIfAborted();
+      signal.throwIfAborted();
       if (error instanceof GatewayBadRequestError && this.proofRefresh) {
-        const probeSignal = AbortSignal.any([AbortSignal.timeout(15_000), ...(options.signal ? [options.signal] : [])]);
+        const probeSignal = AbortSignal.any([AbortSignal.timeout(15_000), signal]);
         let restarted = false;
         try {
           await this.proofRefresh.refresh(probeSignal);

@@ -67,3 +67,33 @@ test('a connection waits for the durable checkpoint and fails before granting on
     checkpoint.resolve(); await rejected; assert.equal(grants, 0);
   } finally { globalThis.Worker = originalWorker; globalThis.fetch = originalFetch; }
 });
+
+for (const index of [0, 1]) {
+  test('proof waiter ' + index + ' can leave without cancelling another RPC', async () => {
+    const proof = fixture(), waiting = deferred<VerifiedGateway>();
+    const signals: AbortSignal[] = [];
+    const refresh = new ProofRefresh(proof, (_, signal) => { signals.push(signal!); return waiting.promise; });
+    const controllers = [new AbortController(), new AbortController()];
+    const calls = controllers.map(c => refresh.refresh(c.signal));
+    controllers[index]!.abort();
+    await assert.rejects(calls[index]!, { name: 'AbortError' });
+    assert.deepEqual(signals.map(s => s.aborted), [false]);
+    waiting.resolve(fixture(11));
+    await calls[1-index];
+    assert.equal(proof.policy_sequence, 11);
+  });
+}
+
+test('abandoned verification cannot publish late evidence', async () => {
+  const proof = fixture(), waiting = deferred<VerifiedGateway>();
+  let observed: AbortSignal | undefined;
+  const refresh = new ProofRefresh(proof, (_, signal) => { observed = signal; return waiting.promise; });
+  const controller = new AbortController();
+  const call = refresh.refresh(controller.signal);
+  controller.abort();
+  await assert.rejects(call, { name: 'AbortError' });
+  assert.ok(observed?.aborted);
+  waiting.resolve(fixture(15));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(proof.policy_sequence, 10);
+});

@@ -328,8 +328,25 @@ its predecessor's charge; the gateway never blindly resends provider ciphertext.
 
 ### Durable media preparation
 
+The SDK sends queue options only when it submits a new media job. Recovery
+uses a fresh request ID and sends `op: "resume"` with the original
+`target_request_id`. All attempts share the original operation's deadline and
+caller cancellation signal. Starting a resume cannot extend or shorten the
+media budget. Session, delegation and evidence expiry still apply.
+
 For durable image and video requests the SDK reports a
 `GatewayMediaPreparationError` when session preparation or reference upload
 fails before the generation RPC. The caller can retire that unused reservation.
 An interruption after the RPC starts can leave a live job. Recover it using
 its original request identity and delivery key without dispatching it again.
+
+The optional image creation flag `disable_chutes_overflow: true`
+(`ImageOptions.disableChutesOverflow`) excludes the Chutes pilot before
+admission. It cannot be combined with `overflow_only`. A gateway that does
+not understand this field rejects the request. Never retry without the flag.
+The authenticated image usage field `providerId` identifies the provider.
+This opt-out makes no independent claim about other providers' weights.
+
+Overlapping SDK media operations on the same client share a verified replacement
+when its policy floor and remaining session lifetime permit. The last owner
+closes a temporary connection. Each proof waiter can cancel independently.

@@ -219,20 +219,55 @@ const completeBody = (requestId: string, lines: string[], result: unknown) => {
   });
 };
 
-async function mediaFixture(handler: (operation: Record<string, unknown>) => Promise<Response>, durableJobs = true) {
+async function mediaFixture(handler: (operation: Record<string, unknown>) => Promise<Response>, durableJobs = true, longImageQueue = false) {
   const key = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
   const publicKey = await crypto.subtle.exportKey('jwk', key.publicKey);
   const client = Object.assign(Object.create(GatewayClient.prototype), {
     options: { gatewayOrigin: 'https://gateway.invalid' },
     proof: { policy_expires_at: Date.now() / 1000 + 600, evidence_expires_at: Date.now() / 1000 + 600, encryption_key: 'a'.repeat(64) },
-    expires: Date.now() / 1000 + 600, session: 'fixture', key: key.privateKey, publicKey,
-    resumable: true, durableJobs,
+    expires: Date.now() / 1000 + (longImageQueue ? 900 : 600), session: 'fixture', key: key.privateKey, publicKey,
+    resumable: true, durableJobs, longImageQueue,
     lifecycle: { enter: () => () => {}, acknowledge: () => {}, retain: () => () => {} },
     transport: { request: async (_url: string, init: RequestInit) => handler(JSON.parse(JSON.parse(init.body as string).payload)) },
   }) as GatewayClient;
   client.videoSession = async () => client;
   client.imageSession = async () => client;
   return client;
+}
+
+for (const [label, kind, queued, timeout] of [
+  ['queued image', 'image', true, 2_050_000],
+  ['ordinary image', 'image', false, 610_000],
+  ['queued video', 'video', true, 4_510_000],
+  ['ordinary video', 'video', false, 850_000],
+] as const) {
+  test(label + ' recovery keeps the original deadline and sends only the resume target', async t => {
+    const id = '12'.repeat(16);
+    const calls: Record<string, unknown>[] = [];
+    const client = await mediaFixture(async operation => {
+      calls.push(operation);
+      const body = calls.length === 1
+        ? frameLine(id, 0, kind + '_progress', { stage: 'generating', percent: 10 })
+        : completeBody(id, [], { done: true });
+      return new Response(body, { headers: { 'ehbp-response-nonce': 'a'.repeat(64) } });
+    }, true, kind === 'image' && queued);
+    const deadlines = t.mock.method(AbortSignal, 'timeout');
+    const result = await client.rpc(kind === 'image'
+      ? { op: 'image', model: 'test', prompt: 'landscape' }
+      : { op: 'video', model: 'test', prompt: 'landscape', references: [], aspect_ratio: '1:1', video_queue: queued },
+    undefined, { requestId: id });
+    assert.deepEqual(result, { done: true });
+    assert.equal(calls.length, 2);
+    const [initial, resume] = calls;
+    assert.ok(initial && resume);
+    assert.equal(initial.op, kind);
+    assert.equal(initial.request_id, id);
+    if (kind === 'image') assert.equal(initial.image_queue, queued ? true : undefined);
+    else assert.equal(initial.video_queue, queued);
+    assert.notEqual(resume.request_id, id);
+    assert.deepEqual(resume, { request_id: resume.request_id, op: 'resume', target_request_id: id });
+    assert.deepEqual(deadlines.mock.calls.map(call => call.arguments[0]), [timeout]);
+  });
 }
 
 test('Layer 1 resumes video & image streams across mid-chunk interruptions without cancelling durable work', async () => {
@@ -341,3 +376,42 @@ test('durable image and video distinguish reference upload failure from an inter
     await assert.rejects(request(client, options), error => error === failure);
   }
 });
+
+test('unsupported durable delivery closes temporary sessions exactly once and leaves the original open', async () => {
+  for (const request of [requestImage, requestVideo]) {
+    for (const temporary of [true, false]) {
+      let closes = 0;
+      const session = { durableJobs: false, close: async () => { closes++; } } as unknown as GatewayClient;
+      const client = temporary ? {} as GatewayClient : session;
+      client.imageSession = client.videoSession = async () => session;
+      await assert.rejects(request(client, {
+        model: 'm', prompt: 'test', references: [{ id: 'a', bytes: PNG_BYTES, mimeType: 'image/png' }],
+        delivery: { jobToken: 'axj_' + 'C'.repeat(43), deliveryKeyBase64Url: generateDurableDeliveryKey() },
+      }), error => error instanceof GatewayMediaPreparationError && String(error.cause).includes('does not support'));
+      assert.equal(closes, temporary ? 1 : 0);
+    }
+  }
+});
+
+for (const kind of ['image', 'video'] as const) {
+  test('caller cancellation stops queued ' + kind + ' during replay backoff', async t => {
+    const id = '23'.repeat(16);
+    const controller = new AbortController();
+    const calls: string[] = [];
+    const client = await mediaFixture(async operation => {
+      calls.push(String(operation.op));
+      return new Response(frameLine(id, 0, kind + '_progress', { stage: 'queued', percent: 0 }),
+        { headers: { 'ehbp-response-nonce': 'a'.repeat(64) } });
+    }, true, true);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const task = client.rpc(kind === 'image'
+      ? { op: 'image', model: 'm', prompt: 'test' }
+      : { op: 'video', model: 'm', prompt: 'test', references: [], video_queue: true },
+      undefined, { requestId: id, signal: controller.signal, onRecovery: () => {
+        queueMicrotask(() => { t.mock.timers.tick(500); controller.abort(); });
+      } });
+    await assert.rejects(task, { name: 'AbortError' });
+    t.mock.timers.tick(4_510_000);
+    assert.deepEqual(calls, [kind]);
+  });
+}
