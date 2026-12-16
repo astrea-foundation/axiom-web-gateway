@@ -46,7 +46,7 @@
   "containers": [
     {
       "name": "gateway",
-      "image": "ghcr.io/astrea-foundation/axiom-web-gateway@sha256:1267b44858dad071771b87c89c32eb832d5b5e62a2a5a21365c9a7d000764a8e",
+      "image": "ghcr.io/astrea-foundation/axiom-web-gateway@sha256:387184fd5e674603dff137b3f26fa9b00318d27f3b2630d04fe592d229e41410",
       "user": "10001:10001",
       "attestation": true,
       "keys": [
