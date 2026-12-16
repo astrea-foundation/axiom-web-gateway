@@ -605,6 +605,49 @@ fn open(state: &State, headers: &HeaderMap, body: &[u8]) -> Result<(Envelope, Re
     Ok((envelope, reply))
 }
 
+fn session_ready_payload(
+    state: &State,
+    caps: &axiom_web_gateway_core::inference::DirectMediaCapabilities,
+    id: &str,
+    expires_at: u64,
+) -> Value {
+    let video_default_duration = if caps.video_durations_seconds.contains(&5) {
+        Some(5u32)
+    } else {
+        caps.video_durations_seconds
+            .first()
+            .copied()
+            .or_else(|| (caps.video_aspect_ratios.len() > 1).then_some(5u32))
+    };
+    json!({
+        "protocol": PROTOCOL,
+        "session_id": id,
+        "expires_at": expires_at,
+        "image_queue": 1,
+        "image_overflow": u8::from(state.chutes_images.is_some()),
+        "image_generation": u8::from(caps.image_generation || state.chutes_images.is_some()),
+        "image_quality_modes": u8::from(caps.image_quality_modes),
+        "image_ultra_enabled": u8::from(caps.image_ultra_enabled),
+        "image_microusd_per_megapixel_step": caps.image_microusd_per_megapixel_step,
+        "video_generation": u8::from(caps.video_generation),
+        "video_aspect_ratios": caps.video_aspect_ratios,
+        "video_duration_seconds": video_default_duration,
+        "video_durations_seconds": caps.video_durations_seconds,
+        "video_price_microusd_per_second": caps.video_price_microusd_per_second,
+        "durable_jobs": 1,
+        "binary_upload": 1,
+        "image_reuse": 1,
+        "historical_previews": 1,
+        "active_image_turns": 1,
+        "stream_recovery": 1,
+        "session_lifecycle": {
+            "version": 1,
+            "heartbeat_interval_seconds": HEARTBEAT_SECONDS,
+            "idle_timeout_seconds": IDLE_SECONDS,
+        },
+    })
+}
+
 async fn session(
     ExtractState(state): ExtractState<Arc<State>>,
     headers: HeaderMap,
@@ -614,7 +657,10 @@ async fn session(
         return rejected(StatusCode::BAD_REQUEST);
     };
     let result = async {
-        ensure!(envelope.session_id.is_none() && envelope.binary.is_none(), "invalid session request");
+        ensure!(
+            envelope.session_id.is_none() && envelope.binary.is_none(),
+            "invalid session request"
+        );
         let payload: SessionPayload = serde_json::from_str(&envelope.payload)?;
         ensure!(
             payload.grant.len() == 47 && payload.grant.starts_with("axw_"),
@@ -655,10 +701,7 @@ async fn session(
         )?;
         let mut client_config = SecureClientConfig::new(&state.config.backend_origin)?;
         client_config.shared_direct_config = state.shared_direct_config.clone();
-        let client = Arc::new(SecureClient::new(
-            client_config,
-            ApiCredential::new(token),
-        )?);
+        let client = Arc::new(SecureClient::new(client_config, ApiCredential::new(token))?);
         let caps = client
             .direct_capabilities(state.shutdown.child_token())
             .await
@@ -679,28 +722,14 @@ async fn session(
         });
         let mut sessions = state.sessions.lock().await;
         let mut uploads = state.uploads.lock().await;
-        admit_session(&mut sessions, &mut uploads, candidate, state.config.max_sessions, now())?;
-        let video_default_duration = if caps.video_durations_seconds.contains(&5) {
-            Some(5u32)
-        } else {
-            caps.video_durations_seconds
-                .first()
-                .copied()
-                .or_else(|| (caps.video_aspect_ratios.len() > 1).then_some(5u32))
-        };
-        Ok::<_, anyhow::Error>(json!({"protocol":PROTOCOL,"session_id":id,"expires_at":expires_at,
-            "image_queue":1,"image_overflow":u8::from(state.chutes_images.is_some()),
-            "image_generation":u8::from(caps.image_generation || state.chutes_images.is_some()),
-            "image_quality_modes":u8::from(caps.image_quality_modes),
-            "image_ultra_enabled":u8::from(caps.image_ultra_enabled),
-            "image_microusd_per_megapixel_step":caps.image_microusd_per_megapixel_step,
-            "video_generation":u8::from(caps.video_generation),
-            "video_aspect_ratios":caps.video_aspect_ratios,
-            "video_duration_seconds":video_default_duration,
-            "video_durations_seconds":caps.video_durations_seconds,
-            "video_price_microusd_per_second":caps.video_price_microusd_per_second,
-            "durable_jobs":1,"binary_upload":1,"image_reuse":1,"historical_previews":1,"active_image_turns":1,
-            "stream_recovery":1,"session_lifecycle":{"version":1,"heartbeat_interval_seconds":HEARTBEAT_SECONDS,"idle_timeout_seconds":IDLE_SECONDS}}))
+        admit_session(
+            &mut sessions,
+            &mut uploads,
+            candidate,
+            state.config.max_sessions,
+            now(),
+        )?;
+        Ok::<_, anyhow::Error>(session_ready_payload(&state, &caps, &id, expires_at))
     }
     .await;
     let payload = match result {
@@ -2737,7 +2766,10 @@ mod tests {
         payload["quality"] = json!("fast");
         payload["image_queue"] = json!("true");
         assert!(serde_json::from_value::<Operation>(payload).is_err());
+    }
 
+    #[test]
+    fn video_rpc_options_parse_strictly() {
         let video_caps: Operation =
             serde_json::from_value(json!({"op": "video_capabilities"})).unwrap();
         assert!(matches!(video_caps, Operation::VideoCapabilities));
