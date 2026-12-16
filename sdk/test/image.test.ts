@@ -105,3 +105,20 @@ test('only strict requests send the Chutes opt-out', async () => {
     await requestImage(client, { model: 'm', prompt: 'test', disableChutesOverflow: strict });
   }
 });
+
+test('image quality option is forwarded and invalid values are rejected pre-dispatch', async () => {
+  for (const quality of ['fast', 'quality', 'ultra'] as const) {
+    const { client } = fixture();
+    const rpc = client.rpc;
+    let seen: string | undefined;
+    client.rpc = async (payload, ...rest) => {
+      if (payload.op === 'image') seen = payload.quality;
+      return rpc(payload, ...rest);
+    };
+    await requestImage(client, { model: 'm', prompt: 'test', quality });
+    assert.equal(seen, quality);
+  }
+  const { client, calls } = fixture();
+  await assert.rejects(requestImage(client, { model: 'm', prompt: 'test', quality: 'bogus' as any }));
+  assert.deepEqual(calls, []);
+});

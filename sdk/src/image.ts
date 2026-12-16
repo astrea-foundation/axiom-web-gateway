@@ -4,6 +4,7 @@ import type { GatewayClient } from './index.js';
 import { validateDurableDelivery, validQueueEstimate, type DurableDelivery, type VideoQueueEstimate } from './video.js';
 import { GatewayDurableResultReadyError, GatewayMediaPreparationError } from './errors.js';
 
+export type ImageQuality = 'fast' | 'quality' | 'ultra';
 export interface ImageReference { id: string; bytes: Uint8Array; mimeType: 'image/png' | 'image/jpeg'; name?: string }
 export type ImageQueueEstimate = VideoQueueEstimate;
 export interface ImageProgress { stage: 'queued' | 'generating' | 'finishing'; percent: number; queue?: ImageQueueEstimate }
@@ -16,6 +17,7 @@ export interface ImageOptions {
   model: string; prompt: string; references?: ImageReference[];
   disableChutesOverflow?: boolean;
   dimensions?: { width: number; height: number }; aspectRatio?: string;
+  quality?: ImageQuality;
   requestId?: string;
   delivery?: DurableDelivery;
   onRecovery?: (attempt: number) => void;
@@ -88,6 +90,7 @@ export async function requestImage(client: GatewayClient, options: ImageOptions,
   const references = options.references ?? [];
   if (!options.model || !options.prompt.trim() || new TextEncoder().encode(options.prompt).length > 8192 || references.length > 5 ||
       new Set(references.map(r=>r.id)).size !== references.length || references.some(r=>!r.id || r.id.length>128 || /[\u0000-\u001f\u007f]/.test(r.id)) ||
+      (options.quality !== undefined && !['fast', 'quality', 'ultra'].includes(options.quality)) ||
       options.dimensions && options.aspectRatio) throw new Error('Provide a prompt and at most five ordered reference images');
   const requestId = options.requestId ?? crypto.randomUUID().replaceAll('-','');
   if (!/^[0-9a-f]{32}$/.test(requestId)) throw new Error('Invalid request identity');
@@ -113,6 +116,7 @@ export async function requestImage(client: GatewayClient, options: ImageOptions,
     const value = await imageSession.rpc({ op:'image', model:options.model, prompt:options.prompt, references:bindings,
       ...(options.disableChutesOverflow ? { disable_chutes_overflow: true } : {}),
       ...(options.dimensions ? { dimensions:options.dimensions } : {}), ...(options.aspectRatio ? { aspect_ratio:options.aspectRatio } : {}),
+      ...(options.quality ? { quality: options.quality } : {}),
       ...(wireDelivery ? { delivery: wireDelivery } : {}) }, frame=>{
       if (frame.kind === 'image_chunk') {
         const chunk = frame.data as { offset?: unknown; data?: unknown };
