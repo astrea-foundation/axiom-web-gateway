@@ -12,7 +12,7 @@ import { GatewayAccountError, GatewayBadRequestError, GatewayRestartedError, Gat
 import { SessionLifecycle } from './session-lifecycle.js';
 import type { VideoAspectRatio } from './video.js';
 export { GatewayAccountError, GatewaySessionError, GatewayRestartedError, GatewayRequestError, GatewayStreamInterruptedError, GatewayDurableResultReadyError, GatewayMediaPreparationError } from './errors.js';
-export { requestImage, type GatewayImage, type ImageOptions, type ImageReference, type ImageProgress, type ImageQueueEstimate } from './image.js';
+export { requestImage, type GatewayImage, type ImageOptions, type ImageQuality, type ImageReference, type ImageProgress, type ImageQueueEstimate } from './image.js';
 export { requestVideo, type DurableDelivery, type GatewayVideo, type VideoAspectRatio, type VideoOptions, type VideoProgress, type VideoQueueEstimate } from './video.js';
 export { DURABLE_JOB_PROTOCOL, generateDurableDeliveryKey, openDurableImageArtifact, openDurableVideoArtifact, type OpenDurableArtifactOptions } from './durable.js';
 export { type Frame } from './frames.js';
@@ -103,6 +103,12 @@ function parseVideoAspectRatios(value: unknown, enabled: boolean): VideoAspectRa
   return parsed.length ? Array.from(new Set(parsed)) : ['1:1'];
 }
 
+function parseVideoDurations(value: unknown): number[] {
+  if (!Array.isArray(value)) return [];
+  const valid = value.filter((item): item is number => typeof item === 'number' && Number.isInteger(item) && item > 0 && item <= 30);
+  return Array.from(new Set(valid)).sort((a, b) => a - b);
+}
+
 export class GatewayClient {
   readonly proof: VerifiedGateway;
   private readonly imageHandles = new ImageHandles();
@@ -110,9 +116,14 @@ export class GatewayClient {
   get reusesImages(): boolean { return this.uploadFeatures?.reuse === true; }
   get adaptivePreviews(): boolean { return this.uploadFeatures?.previews === true; }
   readonly imageGeneration: boolean;
+  readonly imageQualityModes: boolean;
+  readonly imageUltraEnabled: boolean;
+  readonly imageMicrousdPerMegapixelStep?: number;
   readonly videoGeneration: boolean;
   readonly videoAspectRatios: readonly VideoAspectRatio[];
   readonly videoDurationSeconds?: number;
+  readonly videoDurationsSeconds: readonly number[];
+  readonly videoPriceMicrousdPerSecond?: number;
   readonly durableJobs: boolean;
   private readonly proofRefresh: ProofRefresh;
   private readonly lifecycle: SessionLifecycle;
@@ -130,11 +141,27 @@ export class GatewayClient {
     videoDurationSeconds?: number,
     durableJobs = false,
     private readonly uploadFeatures: UploadFeatures = { binary: false, reuse: false, previews: false },
+    mediaV3: {
+      imageQualityModes?: boolean;
+      imageUltraEnabled?: boolean;
+      imageMicrousdPerMegapixelStep?: number;
+      videoDurationsSeconds?: number[];
+      videoPriceMicrousdPerSecond?: number;
+    } = {},
   ) {
     this.proof = proof;
     this.imageGeneration = imageGeneration;
+    this.imageQualityModes = mediaV3.imageQualityModes === true;
+    this.imageUltraEnabled = mediaV3.imageUltraEnabled === true;
+    if (mediaV3.imageMicrousdPerMegapixelStep !== undefined) {
+      this.imageMicrousdPerMegapixelStep = mediaV3.imageMicrousdPerMegapixelStep;
+    }
     this.videoGeneration = videoGeneration;
     this.videoAspectRatios = videoAspectRatios;
+    this.videoDurationsSeconds = mediaV3.videoDurationsSeconds ?? (videoDurationSeconds !== undefined ? [videoDurationSeconds] : []);
+    if (mediaV3.videoPriceMicrousdPerSecond !== undefined) {
+      this.videoPriceMicrousdPerSecond = mediaV3.videoPriceMicrousdPerSecond;
+    }
     this.durableJobs = durableJobs;
     if (videoDurationSeconds !== undefined) this.videoDurationSeconds = videoDurationSeconds;
     this.proofRefresh = new ProofRefresh(proof, (minimum, signal) => attest(options, signal, minimum));
@@ -232,6 +259,11 @@ export class GatewayClient {
       const videoEnabled = value.data.video_generation === 1;
       const videoDuration = Number.isInteger(value.data.video_duration_seconds) && value.data.video_duration_seconds > 0
         ? value.data.video_duration_seconds : undefined;
+      const videoDurations = parseVideoDurations(value.data.video_durations_seconds);
+      const imageMpRate = Number.isInteger(value.data.image_microusd_per_megapixel_step) && value.data.image_microusd_per_megapixel_step > 0
+        ? value.data.image_microusd_per_megapixel_step : undefined;
+      const videoPerSec = Number.isInteger(value.data.video_price_microusd_per_second) && value.data.video_price_microusd_per_second > 0
+        ? value.data.video_price_microusd_per_second : undefined;
       return new GatewayClient(options, proof, transport, keys.privateKey, publicKey, value.data.session_id, expires,
         lifecycle !== undefined, value.data.stream_recovery === 1, value.data.image_queue === 1,
         value.data.image_generation === 1, videoEnabled,
@@ -239,6 +271,12 @@ export class GatewayClient {
         value.data.durable_jobs === 1, {
           binary: value.data.binary_upload === 1, reuse: value.data.image_reuse === 1,
           previews: value.data.historical_previews === 1, activeTurns: value.data.active_image_turns === 1,
+        }, {
+          imageQualityModes: value.data.image_quality_modes === 1 || value.data.image_quality_modes === true,
+          imageUltraEnabled: value.data.image_ultra_enabled === 1 || value.data.image_ultra_enabled === true,
+          ...(imageMpRate !== undefined ? { imageMicrousdPerMegapixelStep: imageMpRate } : {}),
+          videoDurationsSeconds: videoDurations.length ? videoDurations : (videoDuration !== undefined ? [videoDuration] : []),
+          ...(videoPerSec !== undefined ? { videoPriceMicrousdPerSecond: videoPerSec } : {}),
         });
     } catch (error) {
       if (error instanceof GatewaySessionError) throw error;
@@ -292,7 +330,7 @@ export class GatewayClient {
     } finally { release(); }
   }
   async rpc(operation: { op: 'models' } | { op: 'infer'; request: Record<string, unknown>; uploads?: UploadBinding[]; active_turn_start?: number } | { op: 'cancel'; target_request_id: string }
-    | { op: 'image_capabilities' } | { op: 'image'; model: string; prompt: string; references?: Array<{id:string;upload_id:string}>; disable_chutes_overflow?: boolean; dimensions?:{width:number;height:number}; aspect_ratio?:string; delivery?: { job_token: string; delivery_key_b64: string } }
+    | { op: 'image_capabilities' } | { op: 'image'; model: string; prompt: string; references?: Array<{id:string;upload_id:string}>; disable_chutes_overflow?: boolean; dimensions?:{width:number;height:number}; aspect_ratio?:string; quality?: 'fast' | 'quality' | 'ultra'; delivery?: { job_token: string; delivery_key_b64: string } }
     | { op: 'video_capabilities' } | { op: 'video'; model: string; prompt: string; references: Array<{id:string;upload_id:string}>; opening_reference_index?: number; aspect_ratio?: VideoAspectRatio; duration_seconds?: number; video_queue?: boolean; delivery?: { job_token: string; delivery_key_b64: string } }
     | BinaryChunk
     | { op: 'upload_begin'; reuse_image?: boolean; image_handle?: string; upload: { target_request_id: string; model: string; kind: 'image' | 'file'; name: string; mime_type: string; length: number; sha256: string } }

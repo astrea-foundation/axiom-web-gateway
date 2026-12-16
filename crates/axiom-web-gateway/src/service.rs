@@ -13,8 +13,8 @@ use axiom_gateway_protocol::{
 use axiom_web_gateway_core::{
     inference::{
         ImageDimensions, ImageGenerationProgress, ImageGenerationRequest, ImageGenerationStage,
-        InferenceRequest, MAX_GENERATED_IMAGE_BYTES, MAX_GENERATED_VIDEO_BYTES, ProviderEvent,
-        VideoAspectRatio, VideoGenerationRequest,
+        ImageQuality, InferenceRequest, MAX_GENERATED_IMAGE_BYTES, MAX_GENERATED_VIDEO_BYTES,
+        ProviderEvent, VideoAspectRatio, VideoGenerationRequest,
     },
     openai_compat::{ChatCompletionRequest, CompatMode},
     secure_client::{
@@ -189,6 +189,8 @@ enum Operation {
         references: Vec<crate::uploads::ImageReference>,
         dimensions: Option<ImageDimensions>,
         aspect_ratio: Option<String>,
+        #[serde(default)]
+        quality: Option<ImageQuality>,
         #[serde(default)]
         image_queue: bool,
         #[serde(default)]
@@ -678,12 +680,25 @@ async fn session(
         let mut sessions = state.sessions.lock().await;
         let mut uploads = state.uploads.lock().await;
         admit_session(&mut sessions, &mut uploads, candidate, state.config.max_sessions, now())?;
+        let video_default_duration = if caps.video_durations_seconds.contains(&5) {
+            Some(5u32)
+        } else {
+            caps.video_durations_seconds
+                .first()
+                .copied()
+                .or_else(|| (caps.video_aspect_ratios.len() > 1).then_some(5u32))
+        };
         Ok::<_, anyhow::Error>(json!({"protocol":PROTOCOL,"session_id":id,"expires_at":expires_at,
             "image_queue":1,"image_overflow":u8::from(state.chutes_images.is_some()),
             "image_generation":u8::from(caps.image_generation || state.chutes_images.is_some()),
+            "image_quality_modes":u8::from(caps.image_quality_modes),
+            "image_ultra_enabled":u8::from(caps.image_ultra_enabled),
+            "image_microusd_per_megapixel_step":caps.image_microusd_per_megapixel_step,
             "video_generation":u8::from(caps.video_generation),
             "video_aspect_ratios":caps.video_aspect_ratios,
-            "video_duration_seconds":(caps.video_aspect_ratios.len() > 1).then_some(5u32),
+            "video_duration_seconds":video_default_duration,
+            "video_durations_seconds":caps.video_durations_seconds,
+            "video_price_microusd_per_second":caps.video_price_microusd_per_second,
             "durable_jobs":1,"binary_upload":1,"image_reuse":1,"historical_previews":1,"active_image_turns":1,
             "stream_recovery":1,"session_lifecycle":{"version":1,"heartbeat_interval_seconds":HEARTBEAT_SECONDS,"idle_timeout_seconds":IDLE_SECONDS}}))
     }
@@ -1287,12 +1302,26 @@ async fn execute(
             let models = session.client.models(cancellation.clone()).await?;
             output.send("models", serde_json::to_value(models)?).await?;
             let caps = session.client.current_direct_capabilities();
+            let video_default_duration = if caps.video_durations_seconds.contains(&5) {
+                Some(5u32)
+            } else {
+                caps.video_durations_seconds
+                    .first()
+                    .copied()
+                    .or_else(|| (caps.video_aspect_ratios.len() > 1).then_some(5u32))
+            };
             Ok(json!({
                 "image_generation": caps.image_generation || state.chutes_images.is_some(),
+                "image_price_microusd": caps.image_price_microusd,
+                "image_quality_modes": caps.image_quality_modes,
+                "image_ultra_enabled": caps.image_ultra_enabled,
+                "image_microusd_per_megapixel_step": caps.image_microusd_per_megapixel_step,
                 "video_generation": caps.video_generation,
                 "video_aspect_ratios": caps.video_aspect_ratios,
-                "video_duration_seconds": (caps.video_aspect_ratios.len() > 1).then_some(5u32),
+                "video_duration_seconds": video_default_duration,
+                "video_durations_seconds": caps.video_durations_seconds,
                 "video_price_microusd": caps.video_price_microusd,
+                "video_price_microusd_per_second": caps.video_price_microusd_per_second,
             }))
         }
         Operation::ImageCapabilities => {
@@ -1384,13 +1413,25 @@ impl std::error::Error for RequestPhase {}
 async fn resolve_aspect_ratio(
     session: &Session,
     aspect: &str,
+    quality: Option<ImageQuality>,
     overflow_only: bool,
     cancellation: &CancellationToken,
 ) -> Result<ImageDimensions> {
     ensure!(aspect.len() <= 16, "invalid image aspect ratio");
-    if let Ok(dims) = axiom_web_gateway_core::inference::ImageRuntimePolicy::default()
-        .generation_dimensions(aspect)
-    {
+    let caps = session.client.current_direct_capabilities();
+    let effective_quality = if quality.is_some() {
+        quality
+    } else if caps.image_quality_modes {
+        Some(ImageQuality::Fast)
+    } else {
+        None
+    };
+    let default_policy = axiom_web_gateway_core::inference::ImageRuntimePolicy::default();
+    let default_dims = match effective_quality {
+        Some(q) => default_policy.dimensions_for_quality(aspect, q),
+        None => default_policy.generation_dimensions(aspect),
+    };
+    if let Ok(dims) = default_dims {
         return Ok(dims);
     }
     ensure!(!overflow_only, "Unsupported image aspect ratio.");
@@ -1399,9 +1440,11 @@ async fn resolve_aspect_ratio(
         .image_capabilities(cancellation.clone())
         .await
         .context(RequestPhase::UpstreamAttestation)?;
-    runtime
-        .generation_dimensions(aspect)
-        .map_err(anyhow::Error::msg)
+    match effective_quality {
+        Some(q) => runtime.dimensions_for_quality(aspect, q),
+        None => runtime.generation_dimensions(aspect),
+    }
+    .map_err(anyhow::Error::msg)
 }
 
 enum PreparedMedia {
@@ -1420,6 +1463,7 @@ enum PreparedMedia {
         references: crate::uploads::ImageReferences,
         dimensions: Option<ImageDimensions>,
         aspect_ratio: Option<String>,
+        quality: Option<ImageQuality>,
         image_queue: bool,
         overflow_only: bool,
     },
@@ -1579,6 +1623,7 @@ async fn prepare_media(
             references,
             dimensions,
             aspect_ratio,
+            quality,
             image_queue,
             overflow_only,
             delivery,
@@ -1595,6 +1640,7 @@ async fn prepare_media(
                 references,
                 dimensions,
                 aspect_ratio,
+                quality,
                 image_queue,
                 overflow_only,
                 delivery,
@@ -1682,6 +1728,7 @@ async fn prepare_image_media(
     references: Vec<crate::uploads::ImageReference>,
     dimensions: Option<ImageDimensions>,
     aspect_ratio: Option<String>,
+    quality: Option<ImageQuality>,
     image_queue: bool,
     overflow_only: bool,
     delivery: Option<crate::durable::DeliverySpec>,
@@ -1728,6 +1775,7 @@ async fn prepare_image_media(
             references: uploads,
             dimensions,
             aspect_ratio,
+            quality,
             image_queue,
             overflow_only,
         },
@@ -2029,6 +2077,7 @@ async fn execute_image_media(
         references,
         dimensions,
         aspect_ratio,
+        quality,
         image_queue,
         overflow_only,
     } = prepared
@@ -2036,7 +2085,10 @@ async fn execute_image_media(
         anyhow::bail!("expected image media");
     };
     let dimensions = if let Some(aspect) = aspect_ratio {
-        Some(resolve_aspect_ratio(session, &aspect, overflow_only, &job.cancellation).await?)
+        Some(
+            resolve_aspect_ratio(session, &aspect, quality, overflow_only, &job.cancellation)
+                .await?,
+        )
     } else {
         dimensions
     };
@@ -2050,6 +2102,7 @@ async fn execute_image_media(
         prompt: &prompt,
         references: &sources,
         dimensions,
+        quality,
         allow_long_queue: image_queue,
     };
     let (sender, receiver) = mpsc::channel(16);
@@ -2659,9 +2712,29 @@ mod tests {
             Operation::Image {
                 image_queue: true,
                 overflow_only: true,
+                quality: None,
                 ..
             }
         ));
+        payload["quality"] = json!("quality");
+        assert!(matches!(
+            serde_json::from_value::<Operation>(payload.clone()).unwrap(),
+            Operation::Image {
+                quality: Some(ImageQuality::Quality),
+                ..
+            }
+        ));
+        payload["quality"] = json!("ultra");
+        assert!(matches!(
+            serde_json::from_value::<Operation>(payload.clone()).unwrap(),
+            Operation::Image {
+                quality: Some(ImageQuality::Ultra),
+                ..
+            }
+        ));
+        payload["quality"] = json!("bogus");
+        assert!(serde_json::from_value::<Operation>(payload.clone()).is_err());
+        payload["quality"] = json!("fast");
         payload["image_queue"] = json!("true");
         assert!(serde_json::from_value::<Operation>(payload).is_err());
 
@@ -3333,7 +3406,7 @@ mod failure_tests {
         let policy = axiom_web_gateway_core::inference::ImageRuntimePolicy::default();
         let mut chutes_eligible_count = 0usize;
         for ratio in &policy.image.aspect_ratios {
-            let dims = resolve_aspect_ratio(&session, ratio, true, &CancellationToken::new())
+            let dims = resolve_aspect_ratio(&session, ratio, None, true, &CancellationToken::new())
                 .await
                 .unwrap();
             assert_eq!(dims, policy.generation_dimensions(ratio).unwrap());
@@ -3346,6 +3419,7 @@ mod failure_tests {
                 prompt: "A quiet lake",
                 references: &[],
                 dimensions: Some(dims),
+                quality: None,
                 allow_long_queue: true,
             };
             if dims.width <= 2048 && dims.height <= 2048 {
@@ -3357,7 +3431,7 @@ mod failure_tests {
         }
         assert!(chutes_eligible_count >= 7);
         assert!(
-            resolve_aspect_ratio(&session, "99:1", true, &CancellationToken::new())
+            resolve_aspect_ratio(&session, "99:1", None, true, &CancellationToken::new())
                 .await
                 .is_err()
         );

@@ -3,7 +3,8 @@ mod wire;
 
 use anyhow::{Context, Result, ensure};
 use axiom_web_gateway_core::inference::{
-    ImageDimensions, ImageGenerationRequest, InvocationState, RequestUsage, UsageCompleteness,
+    ImageDimensions, ImageGenerationRequest, ImageQuality, InvocationState, RequestUsage,
+    UsageCompleteness,
 };
 use axiom_web_gateway_core::secure_client::{GeneratedImage, SecurityEvidence};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -78,6 +79,7 @@ pub fn eligible_size(request: &ImageGenerationRequest<'_>) -> Option<ImageDimens
         .filter(|size| supports_dimensions(*size))?;
     (request.allow_long_queue
         && request.references.is_empty()
+        && request.quality.unwrap_or_default() == ImageQuality::Fast
         && !request.chat_model_id.trim().is_empty()
         && request.chat_model_id.len() <= 256
         && !request.chat_model_id.chars().any(char::is_control))
@@ -456,9 +458,13 @@ mod tests {
                 width: 1536,
                 height: 1536,
             }),
+            quality: None,
             allow_long_queue: true,
         };
         assert_eq!(eligible_size(&request), request.dimensions);
+        request.quality = Some(ImageQuality::Quality);
+        assert_eq!(eligible_size(&request), None);
+        request.quality = None;
         let image = ImageContent {
             mime_type: "image/png".into(),
             data: "fixture".into(),
