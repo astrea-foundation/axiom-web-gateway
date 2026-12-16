@@ -152,6 +152,7 @@ test('free tier limit failure codes preserve typed code and clear retry timestam
     ['FREE_CONCURRENT_CHAT_LIMIT', 'up to 2 concurrent chats'],
     ['FREE_CONCURRENT_IMAGE_LIMIT', 'up to 2 concurrent image generations'],
     ['FREE_CONCURRENT_VIDEO_LIMIT', 'up to 1 concurrent video generation'],
+    ['FREE_MEDIA_TIER_REQUIRED', 'Free accounts are limited to Fast image generation'],
   ] as const) {
     const err = requestFailure({ code, stage: 'capacity', retry_at: retryAt, message: 'private upstream secret' });
     assert.equal(err.code, code);
