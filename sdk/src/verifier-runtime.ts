@@ -1,4 +1,4 @@
-// Packaged official offline Tinfoil TypeScript verifier + Axiom policy checks;
+// Packaged official offline Tinfoil TypeScript verifier + Astrea AI policy checks;
 // zero network I/O, zero WASM binary download, embedded production trust roots.
 import { ed25519 } from '@noble/curves/ed25519.js';
 import {
@@ -283,7 +283,7 @@ function verifySignedDocument(rawDoc: unknown, key: Uint8Array, domain: string, 
   return asObject(strictJsonParse(decoder.decode(raw)), allowedKeys);
 }
 
-/** Axiom's strict AMD SEV-SNP check: rejects debug, migration, non-zero VMPL, and provisional firmware. */
+/** Astrea AI's strict AMD SEV-SNP check: rejects debug, migration, non-zero VMPL, and provisional firmware. */
 export function verifyStrictSnpReport(bytes: Uint8Array): void {
   if (bytes.length !== 1184) fail();
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -312,7 +312,7 @@ export function verifyStrictSnpReport(bytes: Uint8Array): void {
   }
 }
 
-/** Axiom's strict Intel TDX Quote v4 check: rejects non-v4, non-TDX, or debuggable TDs. */
+/** Astrea AI's strict Intel TDX Quote v4 check: rejects non-v4, non-TDX, or debuggable TDs. */
 export function verifyStrictTdxQuote(bytes: Uint8Array): void {
   if (bytes.length < 0x3fc) fail();
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -384,7 +384,7 @@ async function productionHardwareVerifier(docBytes: Uint8Array, docValue: unknow
   if (!facts) fail();
   const platform = facts.enclaveMeasurement.platform;
   if (platform !== 'sev-snp' && platform !== 'tdx') fail();
-  // Endorsements authenticate the fleet policy. Axiom additionally rejects
+  // Endorsements authenticate the fleet policy. Astrea AI additionally rejects
   // debug/migration capabilities, non-zero VMPL, and provisional SNP firmware
   // even if a future endorsed development policy were to permit them.
   verifyStrictCpuEvidence(docValue, platform);

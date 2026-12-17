@@ -9,8 +9,9 @@ Internal Rust crate names, the Go verifier module, npm package `@axiom/web-gatew
 OCI image repositories, environment variables, wire protocols/headers, and attested
 key IDs retain the frozen `axiom`/`Axiom` codename for protocol and release compatibility.
 
-Includes the Rust service, the same pinned Tinfoil verifier in native and browser
-WASM builds, a TypeScript SDK, Docker images and a measured deployment config generator.
+Includes the Rust service, the pinned native Go Tinfoil verifier executable,
+a TypeScript SDK with an offline WebCrypto browser verifier worker (`@tinfoilsh/verifier`),
+Docker images and a measured deployment config generator.
 Azure dependencies and appliance tooling have been removed. Local checks and
 container builds pass; hosted Tinfoil qualification is still required. No
 production gateway has been deployed.

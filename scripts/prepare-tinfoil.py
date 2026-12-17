@@ -56,18 +56,23 @@ def prepare(args):
     direct = staging or production
     if direct:
         suffix = "-staging" if staging else ""
-        allowed_backends = {
-            f"https://api{suffix}.ai.astrea.systems",
-            f"https://api{suffix}.axiom.stream",
-        }
+        expected_backend = f"https://api{suffix}.ai.astrea.systems"
+        expected_gateway = f"https://axiom-gateway{suffix}.axiomai.containers.tinfoil.dev"
         allowed_browsers = {
             f"https://chat{suffix}.ai.astrea.systems",
             f"https://auth{suffix}.ai.astrea.systems",
             f"https://chat{suffix}.axiom.stream",
             f"https://auth{suffix}.axiom.stream",
         }
-        if (args.backend_origin not in allowed_backends
-                or args.gateway_origin != f"https://axiom-gateway{suffix}.axiomai.containers.tinfoil.dev"
+        if args.backend_origin == f"https://api{suffix}.axiom.stream":
+            env_name = "staging" if staging else "production"
+            raise ValueError(
+                f"AstreaAI {env_name} requires canonical backend_origin {expected_backend} to match "
+                f"/etc/axiom/astreaai-{env_name}.json; legacy browsers still use {args.backend_origin} "
+                "against shared platform state"
+            )
+        if (args.backend_origin != expected_backend
+                or args.gateway_origin != expected_gateway
                 or not set(browsers) <= allowed_browsers):
             raise ValueError("AstreaAI requires its selected environment's exact origins")
         direct_hosts = {
