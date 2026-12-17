@@ -361,6 +361,7 @@ fn is_free_tier_limit_code(code: &str) -> bool {
             | "FREE_CONCURRENT_CHAT_LIMIT"
             | "FREE_CONCURRENT_IMAGE_LIMIT"
             | "FREE_CONCURRENT_VIDEO_LIMIT"
+            | "FREE_MEDIA_TIER_REQUIRED"
     )
 }
 
@@ -375,6 +376,7 @@ fn account_limit_from_wire(body: &[u8]) -> Option<AccountLimitRejection> {
         "free_concurrent_chat_limit" => "FREE_CONCURRENT_CHAT_LIMIT",
         "free_concurrent_image_limit" => "FREE_CONCURRENT_IMAGE_LIMIT",
         "free_concurrent_video_limit" => "FREE_CONCURRENT_VIDEO_LIMIT",
+        "free_media_tier_required" => "FREE_MEDIA_TIER_REQUIRED",
         "concurrent_stream_limit" | "concurrent_chat_limit" => "CONCURRENT_CHAT_LIMIT",
         "concurrent_image_limit" => "CONCURRENT_IMAGE_LIMIT",
         "concurrent_video_limit" => "CONCURRENT_VIDEO_LIMIT",
@@ -3642,6 +3644,7 @@ mod failure_tests {
             ("free_concurrent_chat_limit", "FREE_CONCURRENT_CHAT_LIMIT"),
             ("free_concurrent_image_limit", "FREE_CONCURRENT_IMAGE_LIMIT"),
             ("free_concurrent_video_limit", "FREE_CONCURRENT_VIDEO_LIMIT"),
+            ("free_media_tier_required", "FREE_MEDIA_TIER_REQUIRED"),
             ("concurrent_stream_limit", "CONCURRENT_CHAT_LIMIT"),
             ("concurrent_chat_limit", "CONCURRENT_CHAT_LIMIT"),
             ("concurrent_image_limit", "CONCURRENT_IMAGE_LIMIT"),
