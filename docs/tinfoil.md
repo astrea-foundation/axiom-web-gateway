@@ -71,7 +71,13 @@ python3 scripts/prepare-tinfoil.py \
 `deploy/config.example.json` is an intentionally domain-neutral base runtime template
 (`*.example.com`) whose origin, browser, and publisher-key fields are always overwritten by
 `scripts/prepare-tinfoil.py`. `deploy/tinfoil/tinfoil-config.example.yml` has dummy
-image/key values for schema tests and must not be deployed. The generator rejects mutable
+image/key values for schema tests and must not be deployed.
+`deploy/tinfoil/reviewed-options.json` explicitly declares any reviewed optional flags
+(`direct_worker_host`, `chutes_image_overflow`) expected on the checked-in root
+`tinfoil-config.yml` so CI continues to reject unreviewed egress additions. Update
+`deploy/tinfoil/reviewed-options.json` alongside `tinfoil-config.yml` when enabling
+either option, and pass the same flags to `scripts/publish-documents.py workload` when
+signing. The generator rejects mutable
 image tags, invalid keys, noncanonical origins, and legacy `api*.axiom.stream` as
 `backend_origin` in direct mode (since the baked `deploy/astreaai-*.json` account
 authority is pinned to `api*.ai.astrea.systems`; legacy browsers still talk to
@@ -189,21 +195,23 @@ Intel TDX use the complete pinned offline verifier and the same measured
 boot-key/provenance contract. An empty host list can still permit automatic
 placement; inspect the created instance and qualify its actual platform.
 Unsupported platforms, debug mode and provisional SNP firmware are rejected.
-Use the stable gateway domain signed in the configuration. The generated
-Tinfoil domain can be used directly for staging; a custom domain needs separate
-organization/DNS verification. Create an
-explicitly non-debug staging instance using its published release:
+Use the stable Tinfoil-generated gateway domain signed in the configuration
+(`https://axiom-gateway-staging.axiomai.containers.tinfoil.dev` for staging, matching
+`--astreaai-staging` in `scripts/prepare-tinfoil.py`). Custom domains require separate
+organization/DNS verification and are not used by the `--astreaai-{staging,production}`
+direct-mode contract. Create an explicitly non-debug staging instance using its
+published release:
 
 ```sh
 tinfoil container hosts
 tinfoil container create axiom-gateway-staging \
-  --repo astrea-foundation/axiom-web-gateway --tag v0.0.1-staging.1 --mark-latest=false \
-  --custom-domain gateway-staging.example
+  --repo astrea-foundation/axiom-web-gateway --tag v0.0.1-staging.1 --mark-latest=false
 tinfoil container get axiom-gateway-staging
 ```
 
-Use a stable configured gateway domain and route it to that instance. Its hostname
-must match the signed origin and backend setting before browsers connect.
+Confirm that the instance's Tinfoil hostname matches the signed `public_origin`
+(`https://axiom-gateway-staging.axiomai.containers.tinfoil.dev`) and backend setting
+before browsers connect.
 A Running instance or `/healthz` response is connectivity/readiness, not proof.
 The browser SDK and backend must independently accept fresh nonce-bound evidence.
 

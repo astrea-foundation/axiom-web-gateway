@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -163,9 +164,47 @@ class DeploymentTests(unittest.TestCase):
             chutes_image_overflow=chutes_image_overflow,
         )
         self.assertEqual(expected, config)
+        if chutes_image_overflow:
+            self.assertIn("api.chutes.ai", config["networks"]["verification"]["allow"])
+            self.assertEqual(runtime.get("chutes_images"), {"api_key_env": "CHUTES_API_KEY"})
+            self.assertEqual(container.get("secrets"), ["CHUTES_API_KEY"])
+        else:
+            self.assertNotIn("api.chutes.ai", config["networks"]["verification"]["allow"])
+            self.assertNotIn("chutes_images", runtime)
+            self.assertNotIn("secrets", container)
+        for extra_host in direct_worker_host:
+            self.assertIn(extra_host, config["networks"]["verification"]["allow"])
         if raw_text is not None:
             self.assertEqual(json.dumps(expected, indent=2) + "\n", raw_text)
         return environment
+
+    def load_reviewed_options(self, options_path):
+        data = json.loads(Path(options_path).read_text())
+        if not isinstance(data, dict) or set(data.keys()) != {"direct_worker_host", "chutes_image_overflow"}:
+            raise ValueError("reviewed options must declare exact keys direct_worker_host and chutes_image_overflow")
+        hosts = data["direct_worker_host"]
+        chutes = data["chutes_image_overflow"]
+        if not isinstance(chutes, bool):
+            raise ValueError("chutes_image_overflow must be a boolean")
+        if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts):
+            raise ValueError("direct_worker_host must be a list of strings")
+        if len(hosts) != len(set(hosts)):
+            raise ValueError("duplicate direct_worker_host entries are not allowed")
+        host_pattern = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+"
+        for host in hosts:
+            if not re.fullmatch(host_pattern, host):
+                raise ValueError(f"canonical lowercase direct worker hostname required: {host}")
+        return {"direct_worker_host": tuple(hosts), "chutes_image_overflow": chutes}
+
+    def validate_root_config(self, config_path, options_path):
+        raw_text = Path(config_path).read_text()
+        options = self.load_reviewed_options(options_path)
+        return self.assert_environment_config(
+            json.loads(raw_text),
+            raw_text,
+            direct_worker_host=options["direct_worker_host"],
+            chutes_image_overflow=options["chutes_image_overflow"],
+        )
 
     def test_astreaai_staging_configuration_and_rejection_boundaries(self):
         with tempfile.TemporaryDirectory() as output:
@@ -239,20 +278,60 @@ class DeploymentTests(unittest.TestCase):
                 prepare.prepare(args)
 
     def test_root_tinfoil_config_matches_selected_environment_and_publisher(self):
-        root_text = (ROOT / "tinfoil-config.yml").read_text()
-        self.assert_environment_config(json.loads(root_text), root_text)
-        # Ensure CI's root-config contract accepts legitimate staging releases too.
+        self.validate_root_config(
+            ROOT / "tinfoil-config.yml",
+            ROOT / "deploy/tinfoil/reviewed-options.json",
+        )
+        # Ensure CI's root-config contract accepts legitimate staging/production
+        # configurations with and without explicitly reviewed optional flags,
+        # while still rejecting unreviewed egress hosts or Chutes overflow.
         for environment in ("staging", "production"):
             spec = self.env_spec(environment)
-            with tempfile.TemporaryDirectory() as output:
-                args = self.args(output)
-                setattr(args, f"astreaai_{environment}", True)
-                args.gateway_origin = spec["gateway_origin"]
-                args.backend_origin = spec["backend_origin"]
-                args.browser_origin = list(spec["browser_origins"])
-                config = prepare.prepare(args)
-                generated_text = (Path(output) / "tinfoil-config.yml").read_text()
-                self.assertEqual(self.assert_environment_config(config, generated_text), environment)
+            for opts in (
+                {"direct_worker_host": [], "chutes_image_overflow": False},
+                {"direct_worker_host": ["media2.ai.astrea.systems"], "chutes_image_overflow": True},
+            ):
+                with self.subTest(environment=environment, opts=opts), tempfile.TemporaryDirectory() as output:
+                    args = self.args(output)
+                    setattr(args, f"astreaai_{environment}", True)
+                    args.gateway_origin = spec["gateway_origin"]
+                    args.backend_origin = spec["backend_origin"]
+                    args.browser_origin = list(spec["browser_origins"])
+                    args.direct_worker_host = list(opts["direct_worker_host"])
+                    args.chutes_image_overflow = opts["chutes_image_overflow"]
+                    prepare.prepare(args)
+                    config_path = Path(output) / "tinfoil-config.yml"
+                    options_path = Path(output) / "reviewed-options.json"
+                    options_path.write_text(json.dumps(opts, indent=2) + "\n")
+                    self.assertEqual(self.validate_root_config(config_path, options_path), environment)
+
+                    if opts["chutes_image_overflow"]:
+                        unreviewed = Path(output) / "unreviewed-options.json"
+                        unreviewed.write_text(json.dumps(
+                            {"direct_worker_host": [], "chutes_image_overflow": False}))
+                        with self.assertRaises(AssertionError):
+                            self.validate_root_config(config_path, unreviewed)
+
+                    tampered = json.loads(config_path.read_text())
+                    tampered["networks"]["verification"]["allow"].append("unreviewed.example")
+                    tampered_path = Path(output) / "tampered-tinfoil-config.yml"
+                    tampered_path.write_text(json.dumps(tampered, indent=2) + "\n")
+                    with self.assertRaises(AssertionError):
+                        self.validate_root_config(tampered_path, options_path)
+
+        with tempfile.TemporaryDirectory() as output:
+            for bad_opts in (
+                {"direct_worker_host": []},
+                {"direct_worker_host": [], "chutes_image_overflow": False, "extra": True},
+                {"direct_worker_host": [], "chutes_image_overflow": 1},
+                {"direct_worker_host": ["media2.ai.astrea.systems", "media2.ai.astrea.systems"],
+                 "chutes_image_overflow": False},
+                {"direct_worker_host": ["*.ai.astrea.systems"], "chutes_image_overflow": False},
+            ):
+                bad_path = Path(output) / "bad-options.json"
+                bad_path.write_text(json.dumps(bad_opts))
+                with self.subTest(bad_opts=bad_opts), self.assertRaises(ValueError):
+                    self.load_reviewed_options(bad_path)
 
     def test_publisher_reconstructs_optional_worker_hosts_and_chutes_overflow(self):
         with tempfile.TemporaryDirectory() as output:
