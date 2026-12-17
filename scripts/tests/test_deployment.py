@@ -94,44 +94,122 @@ class DeploymentTests(unittest.TestCase):
             args.astreaai_staging = True
             with self.assertRaises(ValueError):
                 prepare.prepare(args)
-            args.backend_origin = "https://api-staging.axiom.stream"
+            args.backend_origin = "https://api-staging.ai.astrea.systems"
             args.gateway_origin = "https://axiom-gateway-staging.axiomai.containers.tinfoil.dev"
-            args.browser_origin = ["https://chat-staging.axiom.stream", "https://auth-staging.axiom.stream"]
+            args.browser_origin = [
+                "https://chat-staging.ai.astrea.systems",
+                "https://auth-staging.ai.astrea.systems",
+                "https://chat-staging.axiom.stream",
+                "https://auth-staging.axiom.stream",
+            ]
             config = prepare.prepare(args)
             self.assertIn({"AXIOM_DIRECT_CLIENT_CONFIG_FILE": "/etc/axiom/astreaai-staging.json"},
                           config["containers"][0]["env"])
-            self.assertTrue({"95-133-254-84.nodes.verda.host", "worker-staging.axiom.stream", "media-staging.axiom.stream", "nras.attestation.nvidia.com"}
-                            <= set(config["networks"]["verification"]["allow"]))
-            args.direct_worker_host = ["media2.axiom.stream"]
+            self.assertTrue({
+                "95-133-254-84.nodes.verda.host",
+                "api-staging.ai.astrea.systems",
+                "api-staging.axiom.stream",
+                "worker-staging.ai.astrea.systems",
+                "worker-staging.axiom.stream",
+                "media-staging.ai.astrea.systems",
+                "media-staging.axiom.stream",
+                "nras.attestation.nvidia.com",
+            } <= set(config["networks"]["verification"]["allow"]))
+            args.backend_origin = "https://api-staging.axiom.stream"
             config = prepare.prepare(args)
-            self.assertIn("media2.axiom.stream", config["networks"]["verification"]["allow"])
-            args.direct_worker_host = ["*.axiom.stream"]
+            self.assertIn("api-staging.ai.astrea.systems", config["networks"]["verification"]["allow"])
+            args.direct_worker_host = ["media2.ai.astrea.systems"]
+            config = prepare.prepare(args)
+            self.assertIn("media2.ai.astrea.systems", config["networks"]["verification"]["allow"])
+            args.direct_worker_host = ["*.ai.astrea.systems"]
             with self.assertRaises(ValueError):
                 prepare.prepare(args)
             args.direct_worker_host = []
-            args.backend_origin = "https://api.axiom.stream"
-            with self.assertRaises(ValueError):
-                prepare.prepare(args)
+            for bad_backend in ["https://api.ai.astrea.systems", "https://api.axiom.stream"]:
+                args.backend_origin = bad_backend
+                with self.assertRaises(ValueError):
+                    prepare.prepare(args)
 
     def test_astreaai_production_rejects_mixed_environment_and_flags(self):
         with tempfile.TemporaryDirectory() as output:
             args = self.args(output)
             args.astreaai_production = True
-            args.backend_origin = "https://api.axiom.stream"
+            args.backend_origin = "https://api.ai.astrea.systems"
             args.gateway_origin = "https://axiom-gateway.axiomai.containers.tinfoil.dev"
-            args.browser_origin = ["https://chat.axiom.stream", "https://auth.axiom.stream"]
+            args.browser_origin = [
+                "https://chat.ai.astrea.systems",
+                "https://auth.ai.astrea.systems",
+                "https://chat.axiom.stream",
+                "https://auth.axiom.stream",
+            ]
             config = prepare.prepare(args)
             self.assertIn({"AXIOM_DIRECT_CLIENT_CONFIG_FILE": "/etc/axiom/astreaai-production.json"},
                           config["containers"][0]["env"])
-            self.assertTrue({"95-133-254-84.nodes.verda.host", "fghtjrsktqohnoxhcfvd.storage.supabase.co", "worker.axiom.stream", "media.axiom.stream"}
-                            <= set(config["networks"]["verification"]["allow"]))
-            args.browser_origin = ["https://auth-staging.axiom.stream"]
-            with self.assertRaises(ValueError):
-                prepare.prepare(args)
-            args.browser_origin = ["https://auth.axiom.stream"]
+            self.assertTrue({
+                "95-133-254-84.nodes.verda.host",
+                "fghtjrsktqohnoxhcfvd.storage.supabase.co",
+                "api.ai.astrea.systems",
+                "api.axiom.stream",
+                "worker.ai.astrea.systems",
+                "worker.axiom.stream",
+                "media.ai.astrea.systems",
+                "media.axiom.stream",
+            } <= set(config["networks"]["verification"]["allow"]))
+            args.backend_origin = "https://api.axiom.stream"
+            legacy_config = prepare.prepare(args)
+            self.assertIn("api.ai.astrea.systems", legacy_config["networks"]["verification"]["allow"])
+            args.backend_origin = "https://api.ai.astrea.systems"
+            for bad_browser in ["https://auth-staging.ai.astrea.systems", "https://auth-staging.axiom.stream"]:
+                args.browser_origin = [bad_browser]
+                with self.assertRaises(ValueError):
+                    prepare.prepare(args)
+            args.browser_origin = ["https://auth.ai.astrea.systems"]
             args.astreaai_staging = True
             with self.assertRaises(ValueError):
                 prepare.prepare(args)
+
+    def test_root_tinfoil_config_matches_prepare_and_publisher_contract(self):
+        root_text = (ROOT / "tinfoil-config.yml").read_text()
+        config = json.loads(root_text)
+        container = config["containers"][0]
+        runtime = json.loads(next(v["AXIOM_GATEWAY_CONFIG_JSON"] for v in container["env"]
+                                  if "AXIOM_GATEWAY_CONFIG_JSON" in v))
+        self.assertEqual(runtime["public_origin"], "https://axiom-gateway.axiomai.containers.tinfoil.dev")
+        self.assertEqual(runtime["backend_origin"], "https://api.ai.astrea.systems")
+        expected_origins = [
+            "https://chat.ai.astrea.systems",
+            "https://auth.ai.astrea.systems",
+            "https://chat.axiom.stream",
+            "https://auth.axiom.stream",
+        ]
+        self.assertEqual(runtime["browser_origins"], expected_origins)
+        self.assertEqual(config["shim"]["origins"], expected_origins)
+        self.assertTrue({
+            "api.ai.astrea.systems",
+            "worker.ai.astrea.systems",
+            "media.ai.astrea.systems",
+            "api.axiom.stream",
+            "worker.axiom.stream",
+            "media.axiom.stream",
+        } <= set(config["networks"]["verification"]["allow"]))
+        with tempfile.TemporaryDirectory() as output:
+            expected = prepare.prepare(argparse.Namespace(
+                image=container["image"],
+                cvm_version=config["cvm-version"],
+                gateway_origin=runtime["public_origin"],
+                backend_origin=runtime["backend_origin"],
+                browser_origin=runtime["browser_origins"],
+                publisher_key=runtime["publisher_key"],
+                concurrency=runtime["max_concurrency"],
+                sessions=runtime["max_sessions"],
+                output=output,
+                astreaai_staging={"AXIOM_DIRECT_CLIENT_CONFIG_FILE": "/etc/axiom/astreaai-staging.json"}
+                    in container["env"],
+                astreaai_production={"AXIOM_DIRECT_CLIENT_CONFIG_FILE": "/etc/axiom/astreaai-production.json"}
+                    in container["env"],
+            ))
+            self.assertEqual(expected, config)
+            self.assertEqual((Path(output) / "tinfoil-config.yml").read_text(), root_text)
 
     def test_chutes_overflow_uses_a_measured_project_secret_and_egress(self):
         with tempfile.TemporaryDirectory() as output:
@@ -141,9 +219,9 @@ class DeploymentTests(unittest.TestCase):
                 prepare.prepare(args)
 
             args.astreaai_staging = True
-            args.backend_origin = "https://api-staging.axiom.stream"
+            args.backend_origin = "https://api-staging.ai.astrea.systems"
             args.gateway_origin = "https://axiom-gateway-staging.axiomai.containers.tinfoil.dev"
-            args.browser_origin = ["https://chat-staging.axiom.stream"]
+            args.browser_origin = ["https://chat-staging.ai.astrea.systems"]
             config = prepare.prepare(args)
             container = config["containers"][0]
             self.assertEqual(container["secrets"], ["CHUTES_API_KEY"])

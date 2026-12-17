@@ -104,7 +104,7 @@ export class GatewayRequestError extends Error {
   constructor(readonly code: string, readonly stage?: string, retryAt?: number, readonly preGeneration = false) {
     const limitDetail = limitMessage(code);
     super(limitDetail ?? (code === 'RATE_LIMITED' ? 'The provider is busy. Try again shortly.'
-      : code === 'INSUFFICIENT_CREDIT' ? 'Insufficient balance. Top up your Axiom balance to continue.'
+      : code === 'INSUFFICIENT_CREDIT' ? 'Insufficient balance. Top up your Astrea AI balance to continue.'
       : code === 'TRIAL_CAPACITY' ? (retryAt && Number.isFinite(new Date(retryAt * 1000).getTime())
         ? `Free trials are currently at capacity. Check back at ${new Date(retryAt * 1000).toLocaleString()}.`
         : 'Free trials are currently at capacity. Please try again later.')

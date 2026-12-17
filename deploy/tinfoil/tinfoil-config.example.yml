@@ -6,7 +6,7 @@
     "verification": {
       "egress": "allowlist",
       "allow": [
-        "api.axiom.stream",
+        "api.ai.astrea.systems",
         "api.github.com",
         "api.trustedservices.intel.com",
         "fulcio.sigstore.dev",
@@ -54,7 +54,7 @@
       "pids_limit": 128,
       "env": [
         {
-          "AXIOM_GATEWAY_CONFIG_JSON": "{\"listen\":\"0.0.0.0:8080\",\"public_origin\":\"https://gateway-dev.axiom.stream\",\"backend_origin\":\"https://api.axiom.stream\",\"publisher_key\":\"0000000000000000000000000000000000000000000000000000000000000002\",\"browser_origins\":[\"https://app.axiom.stream\"],\"max_concurrency\":32,\"max_sessions\":512,\"attestation_socket\":\"/tinfoil/attestation.sock\",\"encryption_key_path\":\"/run/tinfoil/keys/axiom-encryption/private_key.pem\",\"authorization_key_path\":\"/run/tinfoil/keys/axiom-authorization/private_key.pem\",\"verifier\":\"/usr/local/bin/axiom-gateway-verify\"}"
+          "AXIOM_GATEWAY_CONFIG_JSON": "{\"listen\":\"0.0.0.0:8080\",\"public_origin\":\"https://gateway-dev.ai.astrea.systems\",\"backend_origin\":\"https://api.ai.astrea.systems\",\"publisher_key\":\"0000000000000000000000000000000000000000000000000000000000000002\",\"browser_origins\":[\"https://chat.ai.astrea.systems\"],\"max_concurrency\":32,\"max_sessions\":512,\"attestation_socket\":\"/tinfoil/attestation.sock\",\"encryption_key_path\":\"/run/tinfoil/keys/axiom-encryption/private_key.pem\",\"authorization_key_path\":\"/run/tinfoil/keys/axiom-authorization/private_key.pem\",\"verifier\":\"/usr/local/bin/axiom-gateway-verify\"}"
         }
       ]
     }
@@ -63,7 +63,7 @@
     "upstream-port": 8080,
     "upstream-container": "gateway",
     "origins": [
-      "https://app.axiom.stream"
+      "https://chat.ai.astrea.systems"
     ],
     "paths": [
       "/healthz",

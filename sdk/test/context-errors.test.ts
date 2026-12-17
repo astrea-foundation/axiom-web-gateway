@@ -184,3 +184,9 @@ test('paid concurrency limit failure codes preserve typed code without leaking d
     assert.equal(err.message.includes('private'), false);
   }
 });
+
+test('insufficient credit error displays Astrea AI balance copy', () => {
+  const err = requestFailure({ code: 'INSUFFICIENT_CREDIT', stage: 'upstream_exchange' });
+  assert.equal(err.code, 'INSUFFICIENT_CREDIT');
+  assert.equal(err.message, 'Insufficient balance. Top up your Astrea AI balance to continue.');
+});

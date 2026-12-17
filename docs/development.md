@@ -65,9 +65,10 @@ session's delegated credential.
 
 Only generated configuration with `--astreaai-staging` enables this provider.
 It requires the existing staging browser, API and gateway origins and permits
-both the current and media worker DNS names (`worker-staging.axiom.stream` and
-`media-staging.axiom.stream` for staging; `worker.axiom.stream` and
-`media.axiom.stream` for production, plus optional repeatable
+both the current and media worker DNS names (`worker-staging.ai.astrea.systems` and
+`media-staging.ai.astrea.systems` for staging; `worker.ai.astrea.systems` and
+`media.ai.astrea.systems` for production, alongside legacy `*.axiom.stream`
+transition hosts and optional repeatable
 `--direct-worker-host`) and the NVIDIA appraisal endpoint.
 Production configuration has no provider activation environment variable.
 

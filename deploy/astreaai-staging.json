@@ -9,7 +9,7 @@
     "minimum_policy_sequence": 19
   },
   "account": {
-    "origin": "https://api-staging.axiom.stream",
+    "origin": "https://api-staging.ai.astrea.systems",
     "issuer_key": "17b705895975ede52fbe635efe48a3af0312845082f8b9350465a68678ef1dc2",
     "chat_price": {
       "currency": "USD",
