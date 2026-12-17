@@ -178,8 +178,19 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(json.dumps(expected, indent=2) + "\n", raw_text)
         return environment
 
+    def reject_duplicate_keys(self, pairs):
+        seen = {}
+        for key, value in pairs:
+            if key in seen:
+                raise ValueError(f"duplicate JSON property: {key}")
+            seen[key] = value
+        return seen
+
     def load_reviewed_options(self, options_path):
-        data = json.loads(Path(options_path).read_text())
+        data = json.loads(
+            Path(options_path).read_text(),
+            object_pairs_hook=self.reject_duplicate_keys,
+        )
         if not isinstance(data, dict) or set(data.keys()) != {"direct_worker_host", "chutes_image_overflow"}:
             raise ValueError("reviewed options must declare exact keys direct_worker_host and chutes_image_overflow")
         hosts = data["direct_worker_host"]
@@ -200,7 +211,7 @@ class DeploymentTests(unittest.TestCase):
         raw_text = Path(config_path).read_text()
         options = self.load_reviewed_options(options_path)
         return self.assert_environment_config(
-            json.loads(raw_text),
+            json.loads(raw_text, object_pairs_hook=self.reject_duplicate_keys),
             raw_text,
             direct_worker_host=options["direct_worker_host"],
             chutes_image_overflow=options["chutes_image_overflow"],
@@ -289,6 +300,8 @@ class DeploymentTests(unittest.TestCase):
             spec = self.env_spec(environment)
             for opts in (
                 {"direct_worker_host": [], "chutes_image_overflow": False},
+                {"direct_worker_host": ["media2.ai.astrea.systems"], "chutes_image_overflow": False},
+                {"direct_worker_host": [], "chutes_image_overflow": True},
                 {"direct_worker_host": ["media2.ai.astrea.systems"], "chutes_image_overflow": True},
             ):
                 with self.subTest(environment=environment, opts=opts), tempfile.TemporaryDirectory() as output:
@@ -305,7 +318,7 @@ class DeploymentTests(unittest.TestCase):
                     options_path.write_text(json.dumps(opts, indent=2) + "\n")
                     self.assertEqual(self.validate_root_config(config_path, options_path), environment)
 
-                    if opts["chutes_image_overflow"]:
+                    if opts["chutes_image_overflow"] or opts["direct_worker_host"]:
                         unreviewed = Path(output) / "unreviewed-options.json"
                         unreviewed.write_text(json.dumps(
                             {"direct_worker_host": [], "chutes_image_overflow": False}))
@@ -332,6 +345,14 @@ class DeploymentTests(unittest.TestCase):
                 bad_path.write_text(json.dumps(bad_opts))
                 with self.subTest(bad_opts=bad_opts), self.assertRaises(ValueError):
                     self.load_reviewed_options(bad_path)
+            dup_path = Path(output) / "dup-options.json"
+            dup_path.write_text('{"direct_worker_host": [], "chutes_image_overflow": false, "chutes_image_overflow": true}\n')
+            with self.subTest(bad_opts="duplicate_json_property"), self.assertRaises(ValueError):
+                self.load_reviewed_options(dup_path)
+            dup_host_path = Path(output) / "dup-host-options.json"
+            dup_host_path.write_text('{"direct_worker_host": [], "direct_worker_host": ["media2.ai.astrea.systems"], "chutes_image_overflow": false}\n')
+            with self.subTest(bad_opts="duplicate_host_property"), self.assertRaises(ValueError):
+                self.load_reviewed_options(dup_host_path)
 
     def test_publisher_reconstructs_optional_worker_hosts_and_chutes_overflow(self):
         with tempfile.TemporaryDirectory() as output:
