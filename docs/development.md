@@ -58,18 +58,43 @@ remote dependency and checks every file against its provenance manifest.
 No neighboring checkout or private inference repository is a build input.
 The build host vendors both locked Rust dependency graphs, and the container
 compiles the native `axiom-direct-verify` binary offline. No Python or OpenSSL
-runtime is needed for AstreaAI verification. The image binds its actual executable digest into the image's public AstreaAI staging
-configuration. The file is private to runtime UID 10001 and contains public pins,
-prices and a spending ceiling; account authority always comes from each browser
-session's delegated credential.
+runtime is needed for AstreaAI verification. The image binds its actual executable digest into both
+installed AstreaAI environment configurations (`deploy/astreaai-staging.json` and
+`deploy/astreaai-production.json`) via `scripts/pin-direct-configs.py`. Each file is
+private to runtime UID 10001 and contains public pins, prices, a spending ceiling, and
+an `account.origin` pin (`https://api-staging.ai.astrea.systems` for staging;
+`https://api.ai.astrea.systems` for production); account authority always comes from each
+browser session's delegated credential.
 
-Only generated configuration with `--astreaai-staging` enables this provider.
-It requires the existing staging browser, API and gateway origins and permits
-both the current and media worker DNS names (`worker-staging.axiom.stream` and
-`media-staging.axiom.stream` for staging; `worker.axiom.stream` and
-`media.axiom.stream` for production, plus optional repeatable
-`--direct-worker-host`) and the NVIDIA appraisal endpoint.
-Production configuration has no provider activation environment variable.
+Both `--astreaai-staging` and `--astreaai-production` activate this provider in the
+measured container by setting `AXIOM_DIRECT_CLIENT_CONFIG_FILE` to
+`/etc/axiom/astreaai-staging.json` or `/etc/axiom/astreaai-production.json`. Because
+`SecureClientConfig` enforces exact equality between `backend_origin` and the installed
+`account.origin`, `prepare-tinfoil.py` requires canonical `https://api-staging.ai.astrea.systems`
+(staging) or `https://api.ai.astrea.systems` (production) and rejects legacy
+`https://api*.axiom.stream` as `backend_origin`; legacy browsers still connect via
+`https://api*.axiom.stream` against shared platform state while the enclave gateway talks
+to the canonical backend. Both direct environments require the matching frozen gateway
+origin (`https://axiom-gateway-staging.axiomai.containers.tinfoil.dev` or
+`https://axiom-gateway.axiomai.containers.tinfoil.dev`), a nonempty subset of the four
+environment browser origins (canonical `{chat,auth}*.ai.astrea.systems` and legacy
+`{chat,auth}*.axiom.stream` recovery origins), and allow egress to canonical and legacy
+API, worker, and media DNS names (`api-staging.ai.astrea.systems`,
+`api-staging.axiom.stream`, `worker-staging.ai.astrea.systems`,
+`worker-staging.axiom.stream`, `media-staging.ai.astrea.systems`, and
+`media-staging.axiom.stream` for staging; `api.ai.astrea.systems`, `api.axiom.stream`,
+`worker.ai.astrea.systems`, `worker.axiom.stream`, `media.ai.astrea.systems`, and
+`media.axiom.stream` for production, alongside optional repeatable
+`--direct-worker-host`) plus the NVIDIA appraisal endpoint.
+
+`deploy/astreaai-staging.json` binds `origin` to
+`https://worker-staging.ai.astrea.systems:8443` with `connect_ip: "95.133.254.84"`
+(replacing the earlier `axiom-worker.invalid:8443` placeholder). Because hosted
+`axiom-platform` staging was retired, live staging direct-inference qualification requires
+an external or temporary staging backend and worker attested for
+`worker-staging.ai.astrea.systems:8443` (or publishing signed
+`axiom-direct-client-config-v1` updates via `GET /api/v1/pool/direct-config` to rotate to
+another attested worker origin permitted by `--direct-worker-host`).
 
 At runtime, the gateway keeps one process-wide shared direct-worker configuration
 that refreshes publisher-signed `axiom-direct-client-config-v1` documents from
@@ -197,7 +222,7 @@ attempt active at a time.
 
 Chutes manages the serving build and loaded weights for the fixed
 `Qwen-Image-TEE` route `c5cbd4df-7460-502b-a9f1-01071c670692`. Compatible
-updates on that route can take effect without a new Axiom build or model
+updates on that route can take effect without a new Astrea AI gateway build or model
 pin. The evidence returned to the browser identifies the accepted TEE,
 worker key, and Chutes route. Build and weight provenance is provider-managed.
 

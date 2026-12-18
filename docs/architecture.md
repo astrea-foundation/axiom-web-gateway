@@ -9,7 +9,7 @@ host and storage retain ciphertext and operational metadata only.
 flowchart LR
     Browser <-->|Application EHBP| Shim[Tinfoil shim]
     Shim <-->|Ciphertext over private enclave network| Gateway[Rust gateway]
-    Gateway <-->|Provider E2EE ciphertext| Backend[Axiom platform]
+    Gateway <-->|Provider E2EE ciphertext| Backend[Astrea AI platform]
     Backend <-->|Provider E2EE ciphertext| Provider[Attested provider enclave]
 ```
 
@@ -25,8 +25,8 @@ binding, boot keys, Intel collateral/revocation/strict UpToDate status, Tinfoil
 platform endorsements, workload measurement, Sigstore release identity and
 freshness witnesses in the native gateway/backend executables, while the browser
 SDK runs the official offline TypeScript/WebCrypto verifier (`@tinfoilsh/verifier`)
-with identical Axiom policy and strict SNP/TDX hardware checks inside a module
-worker (eliminating the ~36.6 MiB Go WASM download). Axiom's pinned publisher signs the measured release
+with identical Astrea AI policy and strict SNP/TDX hardware checks inside a module
+worker (eliminating the ~36.6 MiB Go WASM download). Astrea AI's pinned publisher signs the measured release
 artifact's mapping to source revision, dependency locks, image digest and origin.
 This config publisher identifies the release workflow; it is not a per-commit
 allowlist or user approval requirement. Exact measured artifacts and cryptographic

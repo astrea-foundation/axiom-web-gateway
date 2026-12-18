@@ -24,29 +24,64 @@ SDK. It has no push/schedule trigger and deploys nothing. Set the two packages
 to Public in their GitHub package settings once, then confirm an anonymous digest
 pull before releasing configuration; public repository visibility does not make
 GHCR packages public automatically. Production artifacts must use an explicitly
-promoted `main` revision. Axiom's offline release authority signs the trusted
+promoted `main` revision. Astrea AI's offline release authority signs the trusted
 build record; the same repository's Tinfoil workflow provides independently
 verified Sigstore measurement evidence.
 
-Use the pushed manifest digest, independently pinned publisher key and staging
-origins. Generate the measured config into this checkout. The two pinned release
-workflows already live in `.github/workflows`; generation publishes nothing and
-creates no cloud resources:
+Use the pushed manifest digest, independently pinned publisher key, frozen gateway
+hostname, canonical backend origin, all four environment browser origins (both
+canonical `*.ai.astrea.systems` and legacy `*.axiom.stream` origins for zero-downtime
+cutover and `?legacy=1` vault recovery), and the matching `--astreaai-staging` or
+`--astreaai-production` provider activation flag. Generate the measured config into this
+checkout. The two pinned release workflows already live in `.github/workflows`;
+generation publishes nothing and creates no cloud resources:
 
 ```sh
+# Staging cutover example (uses frozen staging gateway origin and 4 staging browser origins):
 python3 scripts/prepare-tinfoil.py \
   --image ghcr.io/astrea-foundation/axiom-web-gateway@sha256:ACTUAL_DIGEST \
   --cvm-version 0.14.13 \
-  --gateway-origin https://gateway-staging.example \
-  --backend-origin https://api-staging.example \
-  --browser-origin https://app-staging.example \
+  --gateway-origin https://axiom-gateway-staging.axiomai.containers.tinfoil.dev \
+  --backend-origin https://api-staging.ai.astrea.systems \
+  --browser-origin https://chat-staging.ai.astrea.systems \
+  --browser-origin https://auth-staging.ai.astrea.systems \
+  --browser-origin https://chat-staging.axiom.stream \
+  --browser-origin https://auth-staging.axiom.stream \
+  --astreaai-staging \
+  --publisher-key PINNED_PUBLIC_KEY_HEX \
+  --output .
+
+# Production cutover example (uses frozen production gateway origin and 4 production browser origins):
+python3 scripts/prepare-tinfoil.py \
+  --image ghcr.io/astrea-foundation/axiom-web-gateway@sha256:ACTUAL_DIGEST \
+  --cvm-version 0.14.13 \
+  --gateway-origin https://axiom-gateway.axiomai.containers.tinfoil.dev \
+  --backend-origin https://api.ai.astrea.systems \
+  --browser-origin https://chat.ai.astrea.systems \
+  --browser-origin https://auth.ai.astrea.systems \
+  --browser-origin https://chat.axiom.stream \
+  --browser-origin https://auth.axiom.stream \
+  --astreaai-production \
+  --concurrency 64 \
+  --sessions 512 \
   --publisher-key PINNED_PUBLIC_KEY_HEX \
   --output .
 ```
 
-`deploy/tinfoil/tinfoil-config.example.yml` has dummy image/key values
-for schema tests and must not be deployed. The generator rejects mutable image
-tags, invalid keys and noncanonical origins. The measured release action is
+`deploy/config.example.json` is an intentionally domain-neutral base runtime template
+(`*.example.com`) whose origin, browser, and publisher-key fields are always overwritten by
+`scripts/prepare-tinfoil.py`. `deploy/tinfoil/tinfoil-config.example.yml` has dummy
+image/key values for schema tests and must not be deployed.
+`deploy/tinfoil/reviewed-options.json` explicitly declares any reviewed optional flags
+(`direct_worker_host`, `chutes_image_overflow`) expected on the checked-in root
+`tinfoil-config.yml` so CI continues to reject unreviewed egress additions. Update
+`deploy/tinfoil/reviewed-options.json` alongside `tinfoil-config.yml` when enabling
+either option, and pass the same flags to `scripts/publish-documents.py workload` when
+signing. The generator rejects mutable
+image tags, invalid keys, noncanonical origins, and legacy `api*.axiom.stream` as
+`backend_origin` in direct mode (since the baked `deploy/astreaai-*.json` account
+authority is pinned to `api*.ai.astrea.systems`; legacy browsers still talk to
+`api*.axiom.stream` against shared platform state). The measured release action is
 pinned to v0.13.2, which supports both boot key grants and container attestation
 access in the reviewed v0.1.14 configuration schema. Earlier v0.11.0 rejects
 this configuration and must not be used. Validate the generated file with
@@ -119,13 +154,15 @@ An updated publisher can select that checkout with `--build-source /path/to/sour
 Build records and publication compare the SHA-256 of the exported image
 configuration bytes. This retains the same identity across classic Docker and
 containerd image stores, where the displayed image ID can instead be a manifest.
-From that source revision, sign Axiom's mapping and
+From that source revision, sign Astrea AI's mapping and
 short-lived policy using the separately managed offline Ed25519 authority. The offline publisher is a trusted release authority; keep its key separate from
 the builder and runtime. `out/build-record.json` records immutable image content
 IDs, clean source revision and lock/recipe hashes. Never accept a record from an
 untrusted builder. Dirty development builds are useful for testing but cannot be
 signed. The workload command checks the published image against that record and
-first verifies the GitHub/Sigstore release workflow identity:
+first verifies the GitHub/Sigstore release workflow identity (pass matching
+`--direct-worker-host` and/or `--chutes-image-overflow` flags if the generated
+configuration used them):
 
 ```sh
 python3 scripts/publish-documents.py workload --key /protected/publisher.pem \
@@ -158,21 +195,23 @@ Intel TDX use the complete pinned offline verifier and the same measured
 boot-key/provenance contract. An empty host list can still permit automatic
 placement; inspect the created instance and qualify its actual platform.
 Unsupported platforms, debug mode and provisional SNP firmware are rejected.
-Use the stable gateway domain signed in the configuration. The generated
-Tinfoil domain can be used directly for staging; a custom domain needs separate
-organization/DNS verification. Create an
-explicitly non-debug staging instance using its published release:
+Use the stable Tinfoil-generated gateway domain signed in the configuration
+(`https://axiom-gateway-staging.axiomai.containers.tinfoil.dev` for staging, matching
+`--astreaai-staging` in `scripts/prepare-tinfoil.py`). Custom domains require separate
+organization/DNS verification and are not used by the `--astreaai-{staging,production}`
+direct-mode contract. Create an explicitly non-debug staging instance using its
+published release:
 
 ```sh
 tinfoil container hosts
 tinfoil container create axiom-gateway-staging \
-  --repo astrea-foundation/axiom-web-gateway --tag v0.0.1-staging.1 --mark-latest=false \
-  --custom-domain gateway-staging.example
+  --repo astrea-foundation/axiom-web-gateway --tag v0.0.1-staging.1 --mark-latest=false
 tinfoil container get axiom-gateway-staging
 ```
 
-Use a stable configured gateway domain and route it to that instance. Its hostname
-must match the signed origin and backend setting before browsers connect.
+Confirm that the instance's Tinfoil hostname matches the signed `public_origin`
+(`https://axiom-gateway-staging.axiomai.containers.tinfoil.dev`) and backend setting
+before browsers connect.
 A Running instance or `/healthz` response is connectivity/readiness, not proof.
 The browser SDK and backend must independently accept fresh nonce-bound evidence.
 
@@ -194,7 +233,7 @@ fail without exposing input or admitting credentials. Verify browser refresh,
 120-second service renewal, 240-second epoch expiry, failed refresh cancellation
 and boot-key rotation/reconnect. Inspect host/edge/container/backend logs and
 storage for absence of plaintext messages/credentials. Load-test the bounded
-concurrency/tenant budgets and measure initial WASM load before public service.
+concurrency/tenant budgets and measure initial verifier worker load before public service.
 
 Keep staging failure closed. Do not enable debug mode, custom test roots, open
 egress, ordinary-TLS-only inference, Azure fallback, or claim qualification from
@@ -248,7 +287,7 @@ paused and its application healthcheck omitted. This bootstraps only the debug
 toolbox, with no account credentials or inference traffic. Inspect the original
 entrypoint manually inside that copy. Restore the normal selected configuration
 on `dev` immediately after tagging the diagnostic configuration. Do not sign an
-Axiom admission mapping for the paused workload or use it for browser chat.
+Astrea AI admission mapping for the paused workload or use it for browser chat.
 
 Tinfoil's instance state describes the confidential VM. A Running VM can have
 an unavailable gateway process; check `/healthz` and fresh `/v1/attestation`
@@ -269,8 +308,8 @@ On October 9, 2026, live evidence rejected by the previous verifier pinned to
 `platform-v0.1.0`. The pinned official verifier now includes upstream
 [publisher migration 224](https://github.com/tinfoilsh/tinfoil-go/pull/224), with
 the exact workflow, immutable repository/organization identity, artifact schemas,
-hardware checks and freshness authentication retained. Update the native
-verifier, backend verifier image and packaged browser WASM together. Restarting
+hardware checks and freshness authentication retained. Update the native verifier, backend verifier image and packaged browser verifier
+(`@tinfoilsh/verifier`) together. Restarting
 an old verifier against a new publisher cannot restore service; it must continue
 to reject the unsupported signing identity.
 
@@ -291,22 +330,37 @@ inference remains unavailable throughout. A failure after readiness exits
 immediately for normal restart handling. No exception text, credentials, keys,
 prompts or responses are written to the startup status file or health output.
 
-Production browser chat uses `https://chat.axiom.stream`; staging uses
-`https://chat-staging.axiom.stream`. The measured listener and Tinfoil shim both
-permit the corresponding chat origin. The matching auth origin remains allowed
-for explicit old-browser recovery during the move. Account, vault and gateway
+Production browser chat uses `https://chat.ai.astrea.systems`; staging uses
+`https://chat-staging.ai.astrea.systems`. The measured listener and Tinfoil shim both
+permit the corresponding chat and auth origins (`*.ai.astrea.systems` and legacy
+`*.axiom.stream` origins for zero-downtime cutover). The matching auth and legacy
+origins remain allowed for explicit old-browser recovery during the move. Account,
+vault and gateway
 session permissions still require their own valid credentials and origin-bound
-proofs. Preparing a new measured deployment and publishing its signed policy is
-required before changing the public chat route; a source configuration edit does
-not update an existing gateway. Keep the current strict attestation checks.
+proofs. Preparing a new measured deployment, running offline
+`scripts/publish-documents.py workload` and `policy` signing (plus installing
+the matching reviewed `axiom-gateway-verify` build and signed documents on the
+platform backend) is required before switching the public chat route; a source
+configuration edit does not update an existing gateway. Keep the current strict
+attestation checks.
 
 The runtime includes separate public AstreaAI account configurations for staging
 and production. The image build binds both to the digest of its independently
 built verifier. Generate a production deployment with `--astreaai-production`;
-this option requires the exact production gateway, API and browser origins and
-cannot be combined with `--astreaai-staging`. The measured deployment selects
-`/etc/axiom/astreaai-production.json`, the production account issuer and immutable
-production price versions. No grant-issuer private key is included in the image.
+this option requires the exact frozen production gateway origin, canonical
+`https://api.ai.astrea.systems` backend origin, and a nonempty subset of the four
+production browser origins (and cannot be combined with `--astreaai-staging`). The
+measured deployment selects `/etc/axiom/astreaai-production.json`, the production
+account issuer and immutable production price versions. No grant-issuer private
+key is included in the image.
+
+> **Release gate (ASTAI-8):** `deploy/astreaai-production.json` and
+> `deploy/astreaai-staging.json` are baked into the container image at build time,
+> while root `tinfoil-config.yml` currently retains the pre-rebrand `containers[0].image`
+> digest until the rebranded container artifacts are built. Remeasuring the old digest
+> alone cannot pick up updated embedded JSON configs: rebuild the runtime/verifier images,
+> repin `containers[0].image` in `tinfoil-config.yml`, re-sign `workload`/`policy`, and
+> qualify live attestation before switching production traffic.
 
 AstreaAI discovery is additive. Its measured installed configuration must retain
 the validated NEAR AI and Tinfoil offerings returned by the production account

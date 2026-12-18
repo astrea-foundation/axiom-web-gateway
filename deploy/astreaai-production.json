@@ -1,5 +1,5 @@
 {
-  "origin": "https://worker.axiom.stream:8443",
+  "origin": "https://worker.ai.astrea.systems:8443",
   "connect_ip": "95.133.254.84",
   "model_manifest": "70f4574bcec58ecc53c5e30680eaed1b29423de013ad743474781252fefeb4fe",
   "verifier": {
@@ -9,7 +9,7 @@
     "minimum_policy_sequence": 23
   },
   "account": {
-    "origin": "https://api.axiom.stream",
+    "origin": "https://api.ai.astrea.systems",
     "issuer_key": "17b705895975ede52fbe635efe48a3af0312845082f8b9350465a68678ef1dc2",
     "chat_price": {
       "currency": "USD",

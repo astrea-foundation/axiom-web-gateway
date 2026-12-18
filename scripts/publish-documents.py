@@ -3,7 +3,7 @@
 
 Workload values come from the published build artifact, never a running quote.
 The backend/browser additionally verify Tinfoil's Sigstore identity and the exact
-artifact measurement before accepting this signed Axiom source/image mapping.
+artifact measurement before accepting this signed Astrea AI source/image mapping.
 """
 import argparse
 import importlib.util
@@ -58,6 +58,38 @@ def signed(payload, domain, key):
     return {"payload": base64.urlsafe_b64encode(raw).decode().rstrip("="), "signature": signature.hex()}
 
 
+def expected_config(config, root=ROOT, *, direct_worker_host=(), chutes_image_overflow=False):
+    containers = config["containers"]
+    if len(containers) != 1 or containers[0]["name"] != "gateway":
+        raise ValueError("unexpected container topology")
+    image = containers[0]["image"]
+    if not re.fullmatch(r"[a-z0-9./_-]+@sha256:[0-9a-f]{64}", image):
+        raise ValueError("immutable gateway image required")
+    runtime = next(v["AXIOM_GATEWAY_CONFIG_JSON"] for v in containers[0]["env"] if "AXIOM_GATEWAY_CONFIG_JSON" in v)
+    runtime = json.loads(runtime)
+    spec = importlib.util.spec_from_file_location("prepare_tinfoil", Path(root) / "scripts/prepare-tinfoil.py")
+    prepare = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prepare)
+    with tempfile.TemporaryDirectory() as output:
+        return prepare.prepare(argparse.Namespace(
+            image=image,
+            cvm_version=config["cvm-version"],
+            gateway_origin=runtime["public_origin"],
+            backend_origin=runtime["backend_origin"],
+            browser_origin=runtime["browser_origins"],
+            publisher_key=runtime["publisher_key"],
+            concurrency=runtime["max_concurrency"],
+            sessions=runtime["max_sessions"],
+            output=output,
+            astreaai_staging={"AXIOM_DIRECT_CLIENT_CONFIG_FILE": "/etc/axiom/astreaai-staging.json"}
+                in containers[0]["env"],
+            astreaai_production={"AXIOM_DIRECT_CLIENT_CONFIG_FILE": "/etc/axiom/astreaai-production.json"}
+                in containers[0]["env"],
+            direct_worker_host=list(direct_worker_host),
+            chutes_image_overflow=bool(chutes_image_overflow),
+        )), image, runtime
+
+
 def workload(args):
     source = getattr(args, "build_source", None)
     root = Path(source).resolve(strict=True) if source else ROOT
@@ -70,26 +102,12 @@ def workload(args):
     # The authenticated release artifact embeds the exact config bytes measured
     # into the workload. Our generator emits JSON, a strict YAML subset.
     config = json.loads(base64.b64decode(artifact["config"], validate=True))
-    containers = config["containers"]
-    if len(containers) != 1 or containers[0]["name"] != "gateway":
-        raise ValueError("unexpected container topology")
-    image = containers[0]["image"]
-    if not re.fullmatch(r"[a-z0-9./_-]+@sha256:[0-9a-f]{64}", image):
-        raise ValueError("immutable gateway image required")
-    runtime = next(v["AXIOM_GATEWAY_CONFIG_JSON"] for v in containers[0]["env"] if "AXIOM_GATEWAY_CONFIG_JSON" in v)
-    runtime = json.loads(runtime)
-    spec = importlib.util.spec_from_file_location("prepare_tinfoil", root / "scripts/prepare-tinfoil.py")
-    prepare = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(prepare)
-    with tempfile.TemporaryDirectory() as output:
-        expected = prepare.prepare(argparse.Namespace(image=image, cvm_version=config["cvm-version"],
-            gateway_origin=runtime["public_origin"], backend_origin=runtime["backend_origin"],
-            browser_origin=runtime["browser_origins"], publisher_key=runtime["publisher_key"],
-            concurrency=runtime["max_concurrency"], sessions=runtime["max_sessions"], output=output,
-            astreaai_staging={"AXIOM_DIRECT_CLIENT_CONFIG_FILE": "/etc/axiom/astreaai-staging.json"}
-                in containers[0]["env"],
-            astreaai_production={"AXIOM_DIRECT_CLIENT_CONFIG_FILE": "/etc/axiom/astreaai-production.json"}
-                in containers[0]["env"]))
+    expected, image, runtime = expected_config(
+        config,
+        root=root,
+        direct_worker_host=getattr(args, "direct_worker_host", None) or (),
+        chutes_image_overflow=getattr(args, "chutes_image_overflow", False),
+    )
     if expected != config:
         raise ValueError("release config differs from the restricted generated topology")
     public = subprocess.check_output(["openssl", "pkey", "-in", args.key, "-pubout", "-outform", "DER"])
@@ -137,6 +155,10 @@ def main():
     parser.add_argument("--build-source", help="clean checkout of the exact build-record source revision")
     parser.add_argument("--engine", choices=["podman", "docker"], default="podman")
     parser.add_argument("--deployment", help="published tinfoil-deployment.json build artifact")
+    parser.add_argument("--direct-worker-host", action="append", default=[],
+                        help="explicitly reviewed extra direct worker host permitted in workload config")
+    parser.add_argument("--chutes-image-overflow", action="store_true",
+                        help="explicitly confirm Chutes image overflow secret and egress in workload config")
     args = parser.parse_args()
     if args.generation < 1 or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.config_repository):
         raise ValueError("invalid generation or config publisher")
