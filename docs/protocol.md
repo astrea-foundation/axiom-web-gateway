@@ -9,7 +9,7 @@ documents with the complete supported vendor verification chain are accepted.
 `POST /v1/attestation` accepts only a random 32-byte lowercase-hex `challenge`.
 The gateway asks `/tinfoil/attestation.sock` for
 `GET /.well-known/tinfoil-attestation/v3?nonce=<challenge>` and returns the public
-v3 document plus signed Axiom workload manifest and policy. Only the random nonce
+v3 document plus signed Astrea AI workload manifest and policy. Only the random nonce
 reaches the attestation service, never user identity, prompts, files or credentials.
 
 Policy schema 2 has sequence, issued/expiry (at most 24 hours), minimum generation
@@ -19,7 +19,7 @@ to image digest, source revision, build recipe, Cargo/Go locks and canonical HTT
 origin. Manifest lookup uses `manifests/<config_digest>.json`. Values are derived
 from a Sigstore-authenticated build artifact, never observed quote measurements.
 
-The browser pins the Axiom publisher independently, fetches current policy from
+The browser pins the Astrea AI publisher independently, fetches current policy from
 the platform and locally runs the packaged native-equivalent verifier. Its own
 nonce, origin, clock and remembered policy sequence are verifier context. The
 verifier checks Tinfoil's nonce/report-data binding, CPU signature, strict vendor

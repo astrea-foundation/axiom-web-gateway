@@ -7,6 +7,7 @@
       "egress": "allowlist",
       "allow": [
         "95-133-254-84.nodes.verda.host",
+        "api.ai.astrea.systems",
         "api.axiom.stream",
         "api.github.com",
         "api.trustedservices.intel.com",
@@ -18,6 +19,7 @@
         "inference.tinfoil.sh",
         "kds-proxy.tinfoil.sh",
         "kdsintf.amd.com",
+        "media.ai.astrea.systems",
         "media.axiom.stream",
         "nras.attestation.nvidia.com",
         "objects.githubusercontent.com",
@@ -25,6 +27,7 @@
         "rekor.sigstore.dev",
         "release-assets.githubusercontent.com",
         "tuf-repo-cdn.sigstore.dev",
+        "worker.ai.astrea.systems",
         "worker.axiom.stream"
       ]
     }
@@ -72,7 +75,7 @@
       "pids_limit": 128,
       "env": [
         {
-          "AXIOM_GATEWAY_CONFIG_JSON": "{\"listen\":\"0.0.0.0:8080\",\"public_origin\":\"https://axiom-gateway.axiomai.containers.tinfoil.dev\",\"backend_origin\":\"https://api.axiom.stream\",\"publisher_key\":\"c14866d87b4feb6ba248a6ffe314c6cf835117c995332c350930105990de83d7\",\"browser_origins\":[\"https://chat.axiom.stream\",\"https://auth.axiom.stream\"],\"max_concurrency\":64,\"max_sessions\":512,\"attestation_socket\":\"/tinfoil/attestation.sock\",\"encryption_key_path\":\"/run/tinfoil/keys/axiom-encryption/private_key.pem\",\"authorization_key_path\":\"/run/tinfoil/keys/axiom-authorization/private_key.pem\",\"verifier\":\"/usr/local/bin/axiom-gateway-verify\"}"
+          "AXIOM_GATEWAY_CONFIG_JSON": "{\"listen\":\"0.0.0.0:8080\",\"public_origin\":\"https://axiom-gateway.axiomai.containers.tinfoil.dev\",\"backend_origin\":\"https://api.ai.astrea.systems\",\"publisher_key\":\"c14866d87b4feb6ba248a6ffe314c6cf835117c995332c350930105990de83d7\",\"browser_origins\":[\"https://chat.ai.astrea.systems\",\"https://auth.ai.astrea.systems\",\"https://chat.axiom.stream\",\"https://auth.axiom.stream\"],\"max_concurrency\":64,\"max_sessions\":512,\"attestation_socket\":\"/tinfoil/attestation.sock\",\"encryption_key_path\":\"/run/tinfoil/keys/axiom-encryption/private_key.pem\",\"authorization_key_path\":\"/run/tinfoil/keys/axiom-authorization/private_key.pem\",\"verifier\":\"/usr/local/bin/axiom-gateway-verify\"}"
         },
         {
           "AXIOM_DIRECT_CLIENT_CONFIG_FILE": "/etc/axiom/astreaai-production.json"
@@ -84,6 +87,8 @@
     "upstream-port": 8080,
     "upstream-container": "gateway",
     "origins": [
+      "https://chat.ai.astrea.systems",
+      "https://auth.ai.astrea.systems",
       "https://chat.axiom.stream",
       "https://auth.axiom.stream"
     ],

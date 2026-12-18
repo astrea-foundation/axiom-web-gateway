@@ -33,7 +33,7 @@ jobs:
           cache-dependency-path: verifier/go.sum
       - run: cd verifier && go test ./... && go vet ./...
       - run: go run github.com/tinfoilsh/tinfoil-config/cmd/tinfoil-config@70d5811ce0f931e4c9a0605a0c479eba94001c74 deploy/tinfoil/tinfoil-config.example.yml
-      - name: Validate selected staging configuration
+      - name: Validate selected root configuration
         if: hashFiles('tinfoil-config.yml') != ''
         run: go run github.com/tinfoilsh/tinfoil-config/cmd/tinfoil-config@70d5811ce0f931e4c9a0605a0c479eba94001c74 tinfoil-config.yml
       - run: pnpm build && pnpm typecheck && pnpm test

@@ -314,3 +314,145 @@ async fn run() -> Result<()> {
     upload_cleanup.await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct TempFileGuard(PathBuf);
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn write_private_temp_copy(source: &Path) -> TempFileGuard {
+        let target = std::env::temp_dir().join(format!(
+            "axiom-direct-config-test-{}.json",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        let bytes = std::fs::read(source).unwrap();
+        std::fs::write(&target, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        TempFileGuard(target)
+    }
+
+    fn run_direct_config_probe(config_path: &Path, backend_origin: &str) -> std::process::Output {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::direct_config_subprocess_probe",
+                "--nocapture",
+            ])
+            .env("AXIOM_DIRECT_CLIENT_CONFIG_FILE", config_path)
+            .env("AXIOM_DIRECT_CONFIG_TEST_BACKEND", backend_origin)
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn direct_config_subprocess_probe() {
+        let Ok(backend_origin) = std::env::var("AXIOM_DIRECT_CONFIG_TEST_BACKEND") else {
+            return;
+        };
+        let shared =
+            axiom_web_gateway_core::secure_client::SecureClientConfig::new(&backend_origin)
+                .expect("SecureClientConfig::new")
+                .build_shared_direct_config()
+                .expect("build_shared_direct_config")
+                .expect("direct config should be loaded from AXIOM_DIRECT_CLIENT_CONFIG_FILE");
+        let current = shared.current().expect("current direct config");
+        assert_eq!(
+            current
+                .account
+                .as_ref()
+                .map(|account| account.origin.as_str()),
+            Some(backend_origin.as_str())
+        );
+    }
+
+    #[test]
+    fn deploy_direct_configs_match_pinned_secure_client_contract() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let production = write_private_temp_copy(&root.join("deploy/astreaai-production.json"));
+        let staging = write_private_temp_copy(&root.join("deploy/astreaai-staging.json"));
+
+        for (file, good_backend, bad_backend, expected_origin) in [
+            (
+                &production.0,
+                "https://api.ai.astrea.systems",
+                "https://api.axiom.stream",
+                "https://worker.ai.astrea.systems:8443",
+            ),
+            (
+                &staging.0,
+                "https://api-staging.ai.astrea.systems",
+                "https://api-staging.axiom.stream",
+                "https://worker-staging.ai.astrea.systems:8443",
+            ),
+        ] {
+            let ok = run_direct_config_probe(file, good_backend);
+            assert!(
+                ok.status.success(),
+                "expected {good_backend} to initialize cleanly; stderr={}",
+                String::from_utf8_lossy(&ok.stderr)
+            );
+            let raw: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+            assert_eq!(raw["origin"].as_str(), Some(expected_origin));
+
+            let mismatch = run_direct_config_probe(file, bad_backend);
+            assert!(
+                !mismatch.status.success(),
+                "expected legacy mismatched backend {bad_backend} to fail startup"
+            );
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&mismatch.stdout),
+                String::from_utf8_lossy(&mismatch.stderr)
+            );
+            assert!(
+                combined
+                    .contains("AstreaAI account authority must match the signed-in account API"),
+                "unexpected failure output for {bad_backend}: {combined}"
+            );
+        }
+
+        let root_config_path = root.join("tinfoil-config.yml");
+        if root_config_path.is_file() {
+            let root_cfg: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&root_config_path).unwrap()).unwrap();
+            let env_entries = root_cfg["containers"][0]["env"].as_array().unwrap();
+            let gateway_json = env_entries
+                .iter()
+                .find_map(|entry| entry.get("AXIOM_GATEWAY_CONFIG_JSON"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap();
+            let gateway_cfg: Config = serde_json::from_str(gateway_json).unwrap();
+            let direct_file = env_entries
+                .iter()
+                .find_map(|entry| entry.get("AXIOM_DIRECT_CLIENT_CONFIG_FILE"))
+                .and_then(serde_json::Value::as_str);
+            if let Some(container_path) = direct_file {
+                let local_file = match container_path {
+                    "/etc/axiom/astreaai-production.json" => &production.0,
+                    "/etc/axiom/astreaai-staging.json" => &staging.0,
+                    other => panic!("unexpected AXIOM_DIRECT_CLIENT_CONFIG_FILE: {other}"),
+                };
+                let checked_in = run_direct_config_probe(local_file, &gateway_cfg.backend_origin);
+                assert!(
+                    checked_in.status.success(),
+                    "root tinfoil-config.yml backend_origin {} disagrees with {container_path}: {}",
+                    gateway_cfg.backend_origin,
+                    String::from_utf8_lossy(&checked_in.stderr)
+                );
+            }
+        }
+    }
+}
