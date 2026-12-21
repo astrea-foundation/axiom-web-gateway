@@ -167,6 +167,26 @@ Never send customer media for qualification. Update the shared planner in
 its owning repository and repin the shared crates together. Rebuild the
 measured gateway before relying on a changed budget.
 
+### Durable media sealing
+
+Decoding and sealing a finished artifact runs as blocking work, one artifact at
+a time per process, so large media does not stall other requests. The payload
+is encrypted in place without changing the v1 artifact format. If the artifact
+fails its digest or metadata checks, the job fails instead of completing with
+unverified media. A storage failure alone still leaves the result available to
+live readers. An explicit stop during sealing or upload discards the result.
+
+To measure scheduling with synthetic payloads at both decoded size limits, run
+
+```sh
+cargo test --offline --locked -p axiom-web-gateway profile_media_sealing -- --ignored --nocapture
+```
+
+The fixture validates and pins a session every 5 ms on a single runtime thread
+while sealing runs. For peak memory, run the test binary directly under
+`/usr/bin/time -l` on macOS. It does not measure provider generation, network
+upload or production throughput.
+
 ### Media progress
 
 The shared client also accepts authenticated AstreaAI image-progress frames. The

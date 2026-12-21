@@ -7,7 +7,7 @@
 
 use aes_gcm::{
     Aes256Gcm, Nonce,
-    aead::{Aead as _, KeyInit as _, Payload},
+    aead::{AeadInPlace as _, KeyInit as _},
 };
 use anyhow::{Context, Result, ensure};
 use base64::{
@@ -90,7 +90,7 @@ pub struct SealInput<'a> {
 }
 
 pub struct SealedArtifact {
-    pub ciphertext: Vec<u8>,
+    pub ciphertext: axum::body::Bytes,
     pub ciphertext_size: usize,
     pub ciphertext_sha256: String,
 }
@@ -180,32 +180,34 @@ pub fn seal_durable_artifact_with_nonce(
     let sig_msg = signature_message(&meta_bytes, &media_digest);
     let signature = input.authorization_key.sign(&sig_msg);
 
-    let mut plaintext = Zeroizing::new(Vec::with_capacity(
-        4 + meta_bytes.len() + 64 + input.raw_media_bytes.len(),
+    // Keep the plaintext zeroizing until the entire payload is encrypted.
+    // The unencrypted header and trailing tag retain the v1 wire layout.
+    let mut buffer = Zeroizing::new(Vec::with_capacity(
+        MAGIC.len()
+            + 1
+            + nonce.len()
+            + 4
+            + meta_bytes.len()
+            + 64
+            + input.raw_media_bytes.len()
+            + 16,
     ));
-    plaintext.extend_from_slice(&u32::try_from(meta_bytes.len())?.to_be_bytes());
-    plaintext.extend_from_slice(&meta_bytes);
-    plaintext.extend_from_slice(&signature.to_bytes());
-    plaintext.extend_from_slice(input.raw_media_bytes);
-
+    buffer.extend_from_slice(MAGIC);
+    buffer.push(VERSION);
+    buffer.extend_from_slice(&nonce);
+    let header_len = buffer.len();
+    buffer.extend_from_slice(&u32::try_from(meta_bytes.len())?.to_be_bytes());
+    buffer.extend_from_slice(&meta_bytes);
+    buffer.extend_from_slice(&signature.to_bytes());
+    buffer.extend_from_slice(input.raw_media_bytes);
     let aad = artifact_aad(input.job_id, input.kind, &auth_key_hex);
     let cipher = Aes256Gcm::new_from_slice(input.delivery_key)
         .map_err(|_| anyhow::anyhow!("invalid delivery key"))?;
-    let encrypted = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: plaintext.as_slice(),
-                aad: &aad,
-            },
-        )
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut buffer[header_len..])
         .map_err(|_| anyhow::anyhow!("durable artifact encryption failed"))?;
-
-    let mut ciphertext = Vec::with_capacity(MAGIC.len() + 1 + nonce.len() + encrypted.len());
-    ciphertext.extend_from_slice(MAGIC);
-    ciphertext.push(VERSION);
-    ciphertext.extend_from_slice(&nonce);
-    ciphertext.extend_from_slice(&encrypted);
+    buffer.extend_from_slice(&tag);
+    let ciphertext = axum::body::Bytes::from(std::mem::take(&mut *buffer));
     ensure!(
         ciphertext.len() <= MAX_DURABLE_ARTIFACT_BYTES,
         "durable artifact ciphertext exceeds limit"
@@ -423,7 +425,7 @@ enum MediaJobState {
     Completed {
         chunk_kind: &'static str,
         result: Value,
-        media_b64: Option<Zeroizing<String>>,
+        media_b64: Option<Arc<Zeroizing<String>>>,
         dropbox_uploaded: bool,
         finished_at: Instant,
     },
@@ -480,7 +482,7 @@ impl MediaJob {
         &self,
         chunk_kind: &'static str,
         result: Value,
-        media_b64: Zeroizing<String>,
+        media_b64: Arc<Zeroizing<String>>,
         dropbox_uploaded: bool,
     ) {
         if let Ok(mut guard) = self.state.lock() {
@@ -658,7 +660,7 @@ enum JobSnapshot {
     Completed {
         chunk_kind: &'static str,
         result: Value,
-        media_b64: Option<Zeroizing<String>>,
+        media_b64: Option<Arc<Zeroizing<String>>>,
         dropbox_uploaded: bool,
     },
     Failed(Value),
@@ -702,7 +704,7 @@ async fn stream_completed_job(
     job_id: &str,
     chunk_kind: &'static str,
     result: Value,
-    media_b64: Option<Zeroizing<String>>,
+    media_b64: Option<Arc<Zeroizing<String>>>,
     dropbox_uploaded: bool,
     output: &mut crate::service::Output,
     stream_disconnect: &CancellationToken,
@@ -819,6 +821,7 @@ pub async fn stream_media_job(
 mod tests {
     use super::*;
     use crate::{Config, now, transport::Identity};
+    use aes_gcm::aead::{Aead as _, Payload};
     use axum::{
         Router,
         extract::{Path as AxumPath, State as AxumState},
@@ -990,7 +993,7 @@ mod tests {
             .is_err()
         );
         // Bit-flip in ciphertext fails AEAD.
-        let mut flipped = sealed.ciphertext.clone();
+        let mut flipped = sealed.ciphertext.to_vec();
         let last = flipped.len() - 1;
         flipped[last] ^= 1;
         assert!(
@@ -1093,6 +1096,10 @@ mod tests {
         assert_eq!(recovered, mp4);
         assert_eq!(meta["media_sha256"], sha);
         // Check stable vector values match what TypeScript test verifies.
+        assert_eq!(
+            sealed.ciphertext_sha256,
+            "8ce2adc373edcc9f2a21ccdc6edc0d7e9b9fa29adb1841b6294e96fa915dacc1"
+        );
         assert_eq!(
             auth_hex,
             "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
@@ -1277,7 +1284,7 @@ mod tests {
         job.complete(
             "video_chunk",
             json!({"upstream_response_verified":true}),
-            b64,
+            Arc::new(b64),
             true,
         );
 

@@ -1990,7 +1990,7 @@ enum CompletedMedia {
 struct GeneratedMedia {
     chunk_kind: &'static str,
     result: Value,
-    media_b64: Zeroizing<String>,
+    media_b64: Arc<Zeroizing<String>>,
     mime_type: &'static str,
 }
 
@@ -2077,7 +2077,7 @@ async fn execute_video_media(
     Ok(CompletedMedia::Generated(GeneratedMedia {
         chunk_kind: "video_chunk",
         result: json!({"upstream_response_verified":true,"video":metadata,"video_data_length":length}),
-        media_b64: data,
+        media_b64: Arc::new(data),
         mime_type: "video/mp4",
     }))
 }
@@ -2106,7 +2106,7 @@ fn finalize_image_media(mut image: GeneratedImage) -> Result<CompletedMedia> {
     Ok(CompletedMedia::Generated(GeneratedMedia {
         chunk_kind: "image_chunk",
         result: json!({"upstream_response_verified":true,"image":metadata,"image_data_length":length}),
-        media_b64: data,
+        media_b64: Arc::new(data),
         mime_type: mime,
     }))
 }
@@ -2185,6 +2185,41 @@ async fn execute_image_media(
     .await
 }
 
+// One maximum-size decode and seal at a time per process. The blocking
+// task owns the permit even after cancellation drops its async waiter.
+async fn seal_job(
+    state: &Arc<State>,
+    job: &Arc<crate::durable::MediaJob>,
+    delivery: &crate::durable::DeliveryConfig,
+    media: &GeneratedMedia,
+) -> Result<crate::durable::SealedArtifact> {
+    static SLOTS: Semaphore = Semaphore::const_new(1);
+    let permit = SLOTS.acquire().await?;
+    let state = Arc::clone(state);
+    let job = Arc::clone(job);
+    let key = delivery.delivery_key.clone();
+    let result = media.result.clone();
+    let mime = media.mime_type;
+    let encoded = Arc::clone(&media.media_b64);
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        ensure!(!job.cancellation.is_cancelled(), "media cancelled");
+        let raw = crate::durable::decode_base64_media(&encoded)?;
+        ensure!(!job.cancellation.is_cancelled(), "media cancelled");
+        crate::durable::seal_durable_artifact(&crate::durable::SealInput {
+            job_id: &job.job_id,
+            kind: job.kind,
+            result: &result,
+            media_mime_type: mime,
+            raw_media_bytes: &raw,
+            delivery_key: &key,
+            authorization_key: &state.authorization_key,
+            created_at: now(),
+        })
+    })
+    .await?
+}
+
 async fn run_media_job(
     state: Arc<State>,
     session: Arc<Session>,
@@ -2207,43 +2242,42 @@ async fn run_media_job(
     ))
     .await;
     release_active(&state, &session.account, &job.job_id, owner).await;
-    match work {
-        Ok(Ok(CompletedMedia::Declined)) if !job.cancellation.is_cancelled() => {
-            job.decline();
-            state.media_jobs.lock().await.prune();
-        }
-        Ok(Ok(CompletedMedia::Generated(media))) if !job.cancellation.is_cancelled() => {
-            let mut dropbox_uploaded = false;
-            if let Some(del) = delivery.as_ref()
-                && let Ok(raw_bytes) = crate::durable::decode_base64_media(&media.media_b64)
-                && let Ok(sealed) =
-                    crate::durable::seal_durable_artifact(&crate::durable::SealInput {
-                        job_id: &job.job_id,
-                        kind: job.kind,
-                        result: &media.result,
-                        media_mime_type: media.mime_type,
-                        raw_media_bytes: &raw_bytes,
-                        delivery_key: &del.delivery_key,
-                        authorization_key: &state.authorization_key,
-                        created_at: now(),
-                    })
-            {
-                dropbox_uploaded = crate::durable::upload_and_complete(
-                    &state,
-                    &job.job_id,
-                    &del.job_token,
-                    &sealed,
+    let work = match work {
+        Ok(Ok(CompletedMedia::Generated(media))) => {
+            let upload = async {
+                let Some(del) = delivery.as_ref() else {
+                    return Ok(false);
+                };
+                let sealed = seal_job(&state, &job, del, &media).await?;
+                ensure!(!job.cancellation.is_cancelled(), "media cancelled");
+                Ok::<_, anyhow::Error>(
+                    crate::durable::upload_and_complete(
+                        &state,
+                        &job.job_id,
+                        &del.job_token,
+                        &sealed,
+                    )
+                    .await
+                    .unwrap_or(false),
                 )
-                .await
-                .unwrap_or(false);
+            };
+            let uploaded = tokio::select! {
+                biased;
+                () = job.cancellation.cancelled() => Err(anyhow::anyhow!("media cancelled")),
+                result = upload => result,
+            };
+            Ok(uploaded.map(|uploaded| (CompletedMedia::Generated(media), uploaded)))
+        }
+        other => other.map(|r| r.map(|outcome| (outcome, false))),
+    };
+    match work {
+        Ok(Ok((outcome, uploaded))) if !job.cancellation.is_cancelled() => {
+            match outcome {
+                CompletedMedia::Declined => job.decline(),
+                CompletedMedia::Generated(media) => {
+                    job.complete(media.chunk_kind, media.result, media.media_b64, uploaded);
+                }
             }
-            drop(delivery);
-            job.complete(
-                media.chunk_kind,
-                media.result,
-                media.media_b64,
-                dropbox_uploaded,
-            );
             state.media_jobs.lock().await.prune();
         }
         failure => {
@@ -3653,6 +3687,106 @@ mod failure_tests {
                     .await
                     .is_err()
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn sealing_rejects_unverified_media_and_stopped_jobs() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let state = test_state(
+            Arc::new(Identity::generate()),
+            Arc::new(crate::recovery::ReplayPool::default()),
+        );
+        let delivery = crate::durable::DeliveryConfig {
+            job_token: Zeroizing::new(String::new()),
+            delivery_key: Zeroizing::new([7; 32]),
+        };
+        let mut registry = crate::durable::MediaJobRegistry::default();
+        let job = registry
+            .insert(
+                "account",
+                &"ab".repeat(16),
+                "image",
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let mut media = GeneratedMedia {
+            chunk_kind: "image_chunk",
+            result: json!({"upstream_response_verified":true,"image":{
+                "sha256":hex::encode(Sha256::digest(b"fixture")),
+                "usage":{"responseVerified":true,"settled":true}}}),
+            media_b64: Arc::new(Zeroizing::new(STANDARD.encode(b"fixture"))),
+            mime_type: "image/png",
+        };
+        seal_job(&state, &job, &delivery, &media).await.unwrap();
+        media.media_b64 = Arc::new(Zeroizing::new(STANDARD.encode(b"changed")));
+        assert!(seal_job(&state, &job, &delivery, &media).await.is_err());
+        media.media_b64 = Arc::new(Zeroizing::new(STANDARD.encode(b"fixture")));
+        job.cancellation.cancel();
+        assert!(seal_job(&state, &job, &delivery, &media).await.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "local scheduling and memory measurement with synthetic maximum-size media"]
+    async fn profile_media_sealing() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let state = test_state(
+            Arc::new(Identity::generate()),
+            Arc::new(crate::recovery::ReplayPool::default()),
+        );
+        let session = tests::fixture_session(1, "account", now());
+        state
+            .sessions
+            .lock()
+            .await
+            .insert(session.id.clone(), session.clone());
+        let delivery = crate::durable::DeliveryConfig {
+            job_token: Zeroizing::new(String::new()),
+            delivery_key: Zeroizing::new([7; 32]),
+        };
+        for (kind, mime_type, bytes) in [
+            ("image", "image/png", MAX_GENERATED_IMAGE_BYTES),
+            ("video", "video/mp4", MAX_GENERATED_VIDEO_BYTES),
+        ] {
+            let mut registry = crate::durable::MediaJobRegistry::default();
+            let job = registry
+                .insert("account", &"ab".repeat(16), kind, CancellationToken::new())
+                .unwrap();
+            let raw = Zeroizing::new(vec![7u8; bytes]);
+            let media = GeneratedMedia {
+                chunk_kind: "fixture",
+                result: json!({"upstream_response_verified":true,(kind):{"sha256":hex::encode(Sha256::digest(&raw)),"usage":{"responseVerified":true,"settled":true}}}),
+                media_b64: Arc::new(Zeroizing::new(STANDARD.encode(&raw))),
+                mime_type,
+            };
+            drop(raw);
+            let start = std::time::Instant::now();
+            let mut worst_tick = Duration::ZERO;
+            let mut worst_lock = Duration::ZERO;
+            let mut ticks = 0;
+            let mut seal = std::pin::pin!(seal_job(&state, &job, &delivery, &media));
+            loop {
+                let before = std::time::Instant::now();
+                tokio::select! {
+                    result = &mut seal => { assert!(result.unwrap().ciphertext_size > bytes); break; }
+                    () = tokio::time::sleep(Duration::from_millis(5)) => {
+                        let sessions = state.sessions.lock().await;
+                        let locked = std::time::Instant::now();
+                        validate_current_session(&sessions, &session, &Operation::Heartbeat).unwrap();
+                        let activity = session.activity.pin();
+                        drop(sessions);
+                        worst_lock = worst_lock.max(locked.elapsed());
+                        drop(activity);
+                        worst_tick = worst_tick.max(before.elapsed());
+                        ticks += 1;
+                    }
+                }
+            }
+            eprintln!(
+                "{kind} bytes={bytes} elapsed={:?} ticks={ticks} longest_tick={worst_tick:?} longest_lock={worst_lock:?}",
+                start.elapsed()
+            );
+            assert!(ticks > 0);
         }
     }
 
