@@ -1868,7 +1868,6 @@ async fn drive_media_future<T, P, Fut>(
     session: &Session,
     job: &crate::durable::MediaJob,
     delivery: Option<&crate::durable::DeliveryConfig>,
-    allow_long_queue: bool,
     mut receiver: mpsc::Receiver<P>,
     future: Fut,
 ) -> Result<T>
@@ -1901,13 +1900,8 @@ where
     heartbeat.tick().await;
     loop {
         tokio::select! {
-            () = job.cancellation.cancelled() => {
-                if allow_long_queue {
-                    // Let the client release its controller position on cancellation.
-                    let _ = tokio::time::timeout(Duration::from_secs(5), &mut future).await;
-                }
-                anyhow::bail!("media request cancelled");
-            }
+            biased;
+            () = job.cancellation.cancelled() => break,
             result = &mut future => return result.context(RequestPhase::UpstreamExchange),
             Some(progress) = receiver.recv() => {
                 let value = serde_json::to_value(progress)?;
@@ -1938,7 +1932,7 @@ where
                     .unwrap_or(false)
                     {
                         job.cancellation.cancel();
-                        anyhow::bail!("media request cancelled");
+                        break;
                     }
                 }
             }
@@ -1955,11 +1949,23 @@ where
                     .unwrap_or(false)
                 {
                     job.cancellation.cancel();
-                    anyhow::bail!("media request cancelled");
+                    break;
                 }
             }
         }
     }
+    // The pool client owns the reservation ID. Give both queued and already
+    // dispatched calls a chance to send their authenticated control request.
+    drain_cancelled_media(receiver, &mut future).await
+}
+
+async fn drain_cancelled_media<T, P>(
+    mut receiver: mpsc::Receiver<P>,
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    receiver.close();
+    let _ = tokio::time::timeout(Duration::from_secs(5), future).await;
+    anyhow::bail!("media request cancelled")
 }
 
 struct CompletedMedia {
@@ -2030,7 +2036,6 @@ async fn execute_video_media(
         session,
         job,
         delivery,
-        video_queue,
         receiver,
         async move { future.await.map_err(anyhow::Error::from) },
     ))
@@ -2162,13 +2167,7 @@ async fn execute_image_media(
         ))
     };
     let image = Box::pin(drive_media_future(
-        state,
-        session,
-        job,
-        delivery,
-        image_queue,
-        receiver,
-        future,
+        state, session, job, delivery, receiver, future,
     ))
     .await?;
     finalize_image_media(image)
@@ -2713,6 +2712,23 @@ async fn forward(event: ProviderEvent, output: &mut Output, verified: &mut bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_drives_controller_cleanup_without_publishing_a_late_result() {
+        let (progress, receiver) = mpsc::channel(1);
+        progress.send(1).await.unwrap();
+        let mut settled = false;
+        let result = drain_cancelled_media(receiver, async {
+            // Pending updates must unblock before the provider can send control.
+            assert!(progress.send(2).await.is_err());
+            tokio::task::yield_now().await;
+            settled = true;
+            Ok("late output")
+        })
+        .await;
+        assert!(settled);
+        assert!(result.is_err());
+    }
 
     #[test]
     fn image_queue_requires_an_explicit_rpc_opt_in() {

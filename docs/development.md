@@ -174,6 +174,10 @@ ordinary image API drains updates when its caller has no progress consumer, so
 workers that report progress remain compatible with gateway image requests.
 Progress never replaces request binding or authenticated stream completion.
 
+Explicit stops from live sessions and durable status reports drive the same
+bounded provider cleanup so the client can send controller cancellation.
+A subscriber disconnect alone does not cancel a durable job.
+
 The 2048² development image profile accepts 20 MiB image uploads/outputs and a
 128 MiB per-account upload pool so five full-size RGBA references fit. Ordinary
 files retain their 10 MiB bound. The SDK accepts the matching image area/byte
