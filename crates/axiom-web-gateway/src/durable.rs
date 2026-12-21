@@ -1153,7 +1153,7 @@ mod tests {
             crate::service::Output {
                 replay: None,
                 reply,
-                sender,
+                sender: Some(sender),
                 digest: Sha256::new(),
                 request_id: "ab".repeat(16),
                 sequence: 0,

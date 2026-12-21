@@ -914,7 +914,7 @@ async fn standard_rpc_response(
         let mut output = Output {
             replay: buffer,
             reply,
-            sender,
+            sender: Some(sender),
             digest: Sha256::new(),
             request_id: payload.request_id.clone(),
             sequence: 0,
@@ -925,8 +925,9 @@ async fn standard_rpc_response(
         );
         let result = if let Some(log) = producer_replay {
             tokio::select! {
-                result = work => result,
+                biased;
                 () = log.abandoned() => { cancellation.cancel(); Ok(Err(anyhow::anyhow!("reply subscriber grace expired"))) }
+                result = work => result,
             }
         } else {
             work.await
@@ -1109,7 +1110,7 @@ async fn resume_response(
         let mut output = Output {
             replay: None,
             reply,
-            sender,
+            sender: Some(sender),
             digest: Sha256::new(),
             request_id: target_id,
             sequence: 0,
@@ -1142,6 +1143,7 @@ impl futures_util::Stream for CancelStream {
         if matches!(poll, std::task::Poll::Ready(None))
             && let Some(log) = &self.replay
             && log.is_finished()
+            && !log.initial_detached()
         {
             log.mark_delivered();
         }
@@ -1151,7 +1153,7 @@ impl futures_util::Stream for CancelStream {
 impl Drop for CancelStream {
     fn drop(&mut self) {
         if let Some(log) = &self.replay {
-            log.detach();
+            log.detach_initial();
         } else {
             self.cancellation.cancel();
         }
@@ -1161,7 +1163,7 @@ impl Drop for CancelStream {
 pub(crate) struct Output {
     pub(crate) replay: Option<Arc<crate::recovery::Replay>>,
     pub(crate) reply: Reply,
-    pub(crate) sender: mpsc::Sender<std::result::Result<Bytes, std::io::Error>>,
+    pub(crate) sender: Option<mpsc::Sender<std::result::Result<Bytes, std::io::Error>>>,
     pub(crate) digest: Sha256,
     pub(crate) request_id: String,
     pub(crate) sequence: u64,
@@ -1177,20 +1179,24 @@ impl Output {
             log.append(&frame).await?;
         }
         self.sequence += 1;
-        tokio::time::timeout(
-            Duration::from_secs(30),
-            self.sender.send(Ok(Bytes::from(bytes))),
-        )
-        .await
-        .context("browser backpressure deadline")?
-        .map_err(|_| anyhow::anyhow!("browser disconnected"))
-        .or_else(|error| {
-            if self.replay.is_some() {
-                Ok(())
-            } else {
-                Err(error)
+        if let Some(sender) = &self.sender {
+            let sent =
+                tokio::time::timeout(Duration::from_secs(30), sender.send(Ok(Bytes::from(bytes))))
+                    .await;
+            if matches!(sent, Ok(Ok(()))) {
+                return Ok(());
             }
-        })
+        }
+        // The original stream must end without a terminal. Only the retained
+        // transcript can continue, and only while every frame remains available.
+        let log = self
+            .replay
+            .as_ref()
+            .context("browser disconnected or stalled")?;
+        ensure!(log.replayable().await, "response recovery unavailable");
+        log.detach_initial();
+        self.sender = None;
+        Ok(())
     }
     pub(crate) async fn terminal(&mut self, success: bool, result: Value) -> Result<()> {
         let digest = hex::encode(self.digest.clone().finalize());
@@ -2284,7 +2290,7 @@ async fn media_rpc_response(
             let mut output = Output {
                 replay: None,
                 reply,
-                sender,
+                sender: Some(sender),
                 digest: Sha256::new(),
                 request_id,
                 sequence: 0,
@@ -2316,7 +2322,7 @@ async fn media_rpc_response(
         let mut output = Output {
             replay: None,
             reply,
-            sender,
+            sender: Some(sender),
             digest: Sha256::new(),
             request_id,
             sequence: 0,
@@ -3075,13 +3081,65 @@ mod tests {
             Output {
                 replay: None,
                 reply,
-                sender,
+                sender: Some(sender),
                 digest: Sha256::new(),
                 request_id: "ab".repeat(16),
                 sequence: 0,
             },
             receiver,
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_subscriber_detaches_once_and_replays_in_order() {
+        let (mut out, receiver) = output();
+        let log = crate::recovery::Replay::new().unwrap();
+        out.replay = Some(log.clone());
+        let stream = CancelStream {
+            inner: tokio_stream::wrappers::ReceiverStream::new(receiver),
+            cancellation: CancellationToken::new(),
+            replay: Some(log.clone()),
+        };
+        for n in 0..17 {
+            out.send("text_delta", json!(n)).await.unwrap();
+        }
+        assert!(out.sender.is_none());
+        let subscriber = log.attach();
+        drop(stream);
+        assert!(!log.is_delivered());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(31), log.abandoned())
+                .await
+                .is_err()
+        );
+        out.terminal(true, json!({})).await.unwrap();
+        for n in 0..18 {
+            let frame = log.frame(n).await.unwrap().0.unwrap();
+            assert_eq!(frame["sequence"], n);
+            if n < 17 {
+                assert_eq!(frame["data"], n);
+            } else {
+                assert_eq!(frame["data"]["success"], true);
+            }
+        }
+        drop(subscriber);
+        tokio::time::timeout(Duration::from_secs(31), log.abandoned())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_unrecoverable_subscriber_fails() {
+        let (mut out, _rx) = output();
+        let pool = Arc::new(crate::recovery::ReplayPool::new(1, 1));
+        let log = crate::recovery::Replay::new_in(&pool).unwrap();
+        out.replay = Some(log.clone());
+        for n in 0..16 {
+            out.send("text_delta", json!(n)).await.unwrap();
+        }
+        assert!(out.send("text_delta", json!(16)).await.is_err());
+        assert!(!log.initial_detached());
+        assert!(log.frame(0).await.is_err());
     }
 
     #[tokio::test]

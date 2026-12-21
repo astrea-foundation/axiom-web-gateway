@@ -365,6 +365,12 @@ producer waits at most thirty seconds for a subscriber; after that it cancels.
 Ordinary execution (600 seconds), session expiry, proof and shutdown limits
 remain binding. Explicit Cancel bypasses the subscriber grace period.
 
+A connected reader that accepts nothing for thirty seconds is detached once, but
+only while every frame of its reply is still buffered. The original stream then
+ends without a terminal, and a `resume` inside the usual grace period receives
+the same ordered frames. If the reply is no longer replayable, it fails and the
+upstream request is cancelled.
+
 A resumed connection encrypts the original ordered frames under its fresh EHBP
 context. The SDK rechecks the entire transcript from sequence zero, request
 binding, terminal and authenticated EOF. It also compares the replayed prefix to
