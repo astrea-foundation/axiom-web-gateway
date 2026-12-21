@@ -7,7 +7,7 @@
 
 use aes_gcm::{
     Aes256Gcm, Nonce,
-    aead::{Aead as _, KeyInit as _, Payload},
+    aead::{AeadInPlace as _, KeyInit as _},
 };
 use anyhow::{Context, Result, ensure};
 use base64::{
@@ -90,7 +90,7 @@ pub struct SealInput<'a> {
 }
 
 pub struct SealedArtifact {
-    pub ciphertext: Vec<u8>,
+    pub ciphertext: axum::body::Bytes,
     pub ciphertext_size: usize,
     pub ciphertext_sha256: String,
 }
@@ -180,32 +180,34 @@ pub fn seal_durable_artifact_with_nonce(
     let sig_msg = signature_message(&meta_bytes, &media_digest);
     let signature = input.authorization_key.sign(&sig_msg);
 
-    let mut plaintext = Zeroizing::new(Vec::with_capacity(
-        4 + meta_bytes.len() + 64 + input.raw_media_bytes.len(),
+    // Keep the plaintext zeroizing until the entire payload is encrypted.
+    // The unencrypted header and trailing tag retain the v1 wire layout.
+    let mut buffer = Zeroizing::new(Vec::with_capacity(
+        MAGIC.len()
+            + 1
+            + nonce.len()
+            + 4
+            + meta_bytes.len()
+            + 64
+            + input.raw_media_bytes.len()
+            + 16,
     ));
-    plaintext.extend_from_slice(&u32::try_from(meta_bytes.len())?.to_be_bytes());
-    plaintext.extend_from_slice(&meta_bytes);
-    plaintext.extend_from_slice(&signature.to_bytes());
-    plaintext.extend_from_slice(input.raw_media_bytes);
-
+    buffer.extend_from_slice(MAGIC);
+    buffer.push(VERSION);
+    buffer.extend_from_slice(&nonce);
+    let header_len = buffer.len();
+    buffer.extend_from_slice(&u32::try_from(meta_bytes.len())?.to_be_bytes());
+    buffer.extend_from_slice(&meta_bytes);
+    buffer.extend_from_slice(&signature.to_bytes());
+    buffer.extend_from_slice(input.raw_media_bytes);
     let aad = artifact_aad(input.job_id, input.kind, &auth_key_hex);
     let cipher = Aes256Gcm::new_from_slice(input.delivery_key)
         .map_err(|_| anyhow::anyhow!("invalid delivery key"))?;
-    let encrypted = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: plaintext.as_slice(),
-                aad: &aad,
-            },
-        )
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut buffer[header_len..])
         .map_err(|_| anyhow::anyhow!("durable artifact encryption failed"))?;
-
-    let mut ciphertext = Vec::with_capacity(MAGIC.len() + 1 + nonce.len() + encrypted.len());
-    ciphertext.extend_from_slice(MAGIC);
-    ciphertext.push(VERSION);
-    ciphertext.extend_from_slice(&nonce);
-    ciphertext.extend_from_slice(&encrypted);
+    buffer.extend_from_slice(&tag);
+    let ciphertext = axum::body::Bytes::from(std::mem::take(&mut *buffer));
     ensure!(
         ciphertext.len() <= MAX_DURABLE_ARTIFACT_BYTES,
         "durable artifact ciphertext exceeds limit"
@@ -412,6 +414,9 @@ pub async fn report_failure(
 // ---- Decoupled MediaJob & In-Memory Cache (Layer 1) ----
 
 enum MediaJobState {
+    Declined {
+        finished_at: Instant,
+    },
     Running {
         progress_kind: &'static str,
         latest_progress: Option<Value>,
@@ -420,7 +425,7 @@ enum MediaJobState {
     Completed {
         chunk_kind: &'static str,
         result: Value,
-        media_b64: Option<Zeroizing<String>>,
+        media_b64: Option<Arc<Zeroizing<String>>>,
         dropbox_uploaded: bool,
         finished_at: Instant,
     },
@@ -459,18 +464,32 @@ impl MediaJob {
         }
     }
 
+    pub fn decline(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = MediaJobState::Declined {
+                finished_at: Instant::now(),
+            };
+            self.version.send_modify(|v| *v += 1);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_declined(&self) -> bool {
+        matches!(*self.state.lock().unwrap(), MediaJobState::Declined { .. })
+    }
+
     pub fn complete(
         &self,
         chunk_kind: &'static str,
         result: Value,
-        media_b64: Option<Zeroizing<String>>,
+        media_b64: Arc<Zeroizing<String>>,
         dropbox_uploaded: bool,
     ) {
         if let Ok(mut guard) = self.state.lock() {
             *guard = MediaJobState::Completed {
                 chunk_kind,
                 result,
-                media_b64,
+                media_b64: Some(media_b64),
                 dropbox_uploaded,
                 finished_at: Instant::now(),
             };
@@ -495,7 +514,9 @@ impl MediaJob {
         self.state.lock().is_ok_and(|g| {
             matches!(
                 *g,
-                MediaJobState::Completed { .. } | MediaJobState::Failed { .. }
+                MediaJobState::Declined { .. }
+                    | MediaJobState::Completed { .. }
+                    | MediaJobState::Failed { .. }
             )
         })
     }
@@ -533,7 +554,8 @@ impl MediaJobRegistry {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                     {
-                        MediaJobState::Completed { finished_at, .. }
+                        MediaJobState::Declined { finished_at }
+                        | MediaJobState::Completed { finished_at, .. }
                         | MediaJobState::Failed { finished_at, .. } => finished_at,
                         MediaJobState::Running { .. } => Instant::now(),
                     }
@@ -585,7 +607,8 @@ impl MediaJobRegistry {
             };
             match &*guard {
                 MediaJobState::Running { .. } => true,
-                MediaJobState::Completed { finished_at, .. }
+                MediaJobState::Declined { finished_at }
+                | MediaJobState::Completed { finished_at, .. }
                 | MediaJobState::Failed { finished_at, .. } => {
                     now.saturating_duration_since(*finished_at) < COMPLETED_RETENTION
                 }
@@ -628,6 +651,7 @@ impl MediaJobRegistry {
 }
 
 enum JobSnapshot {
+    Declined,
     Running {
         progress_kind: &'static str,
         progress: Option<Value>,
@@ -636,7 +660,7 @@ enum JobSnapshot {
     Completed {
         chunk_kind: &'static str,
         result: Value,
-        media_b64: Option<Zeroizing<String>>,
+        media_b64: Option<Arc<Zeroizing<String>>>,
         dropbox_uploaded: bool,
     },
     Failed(Value),
@@ -648,6 +672,7 @@ fn snapshot_job(job: &MediaJob, last_progress_seq: u64) -> Result<JobSnapshot> {
         .lock()
         .map_err(|_| anyhow::anyhow!("job state poisoned"))?;
     Ok(match &*guard {
+        MediaJobState::Declined { .. } => JobSnapshot::Declined,
         MediaJobState::Running {
             progress_kind,
             latest_progress,
@@ -679,7 +704,7 @@ async fn stream_completed_job(
     job_id: &str,
     chunk_kind: &'static str,
     result: Value,
-    media_b64: Option<Zeroizing<String>>,
+    media_b64: Option<Arc<Zeroizing<String>>>,
     dropbox_uploaded: bool,
     output: &mut crate::service::Output,
     stream_disconnect: &CancellationToken,
@@ -736,6 +761,14 @@ pub async fn stream_media_job(
     loop {
         watch_rx.borrow_and_update();
         match snapshot_job(job, last_progress_seq)? {
+            JobSnapshot::Declined => {
+                return tokio::select! {
+                    biased;
+                    () = stream_disconnect.cancelled() => anyhow::bail!("subscriber disconnected"),
+                    () = job.cancellation.cancelled() => anyhow::bail!("job cancelled"),
+                    res = output.terminal(true, json!({"overflow_admitted": false})) => res,
+                };
+            }
             JobSnapshot::Running {
                 progress_kind,
                 progress,
@@ -788,6 +821,7 @@ pub async fn stream_media_job(
 mod tests {
     use super::*;
     use crate::{Config, now, transport::Identity};
+    use aes_gcm::aead::{Aead as _, Payload};
     use axum::{
         Router,
         extract::{Path as AxumPath, State as AxumState},
@@ -959,7 +993,7 @@ mod tests {
             .is_err()
         );
         // Bit-flip in ciphertext fails AEAD.
-        let mut flipped = sealed.ciphertext.clone();
+        let mut flipped = sealed.ciphertext.to_vec();
         let last = flipped.len() - 1;
         flipped[last] ^= 1;
         assert!(
@@ -1063,6 +1097,10 @@ mod tests {
         assert_eq!(meta["media_sha256"], sha);
         // Check stable vector values match what TypeScript test verifies.
         assert_eq!(
+            sealed.ciphertext_sha256,
+            "8ce2adc373edcc9f2a21ccdc6edc0d7e9b9fa29adb1841b6294e96fa915dacc1"
+        );
+        assert_eq!(
             auth_hex,
             "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
         );
@@ -1122,7 +1160,7 @@ mod tests {
             crate::service::Output {
                 replay: None,
                 reply,
-                sender,
+                sender: Some(sender),
                 digest: Sha256::new(),
                 request_id: "ab".repeat(16),
                 sequence: 0,
@@ -1150,6 +1188,64 @@ mod tests {
                 serde_json::from_slice(&plain).unwrap()
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn only_explicit_decline_sends_success_without_chunks() {
+        let mut registry = MediaJobRegistry::default();
+        let job = registry
+            .insert(
+                "account",
+                &"ab".repeat(16),
+                "image",
+                CancellationToken::new(),
+            )
+            .unwrap();
+        job.decline();
+        registry.prune();
+        assert!(job.is_finished());
+        for first in [true, false] {
+            let (mut output, mut rx, material) = test_output();
+            stream_media_job(&job, &mut output, &CancellationToken::new(), first)
+                .await
+                .unwrap();
+            drop(output);
+            let mut frames = Vec::new();
+            while let Some(item) = rx.recv().await {
+                frames.push(item.unwrap().to_vec());
+            }
+            let decrypted = decrypt_frames(frames, &material);
+            assert_eq!(decrypted.len(), 1 + usize::from(first));
+            let terminal = decrypted.last().unwrap();
+            assert_eq!(terminal["kind"], "terminal");
+            assert_eq!(terminal["data"]["success"], true);
+            assert_eq!(
+                terminal["data"]["result"],
+                json!({"overflow_admitted":false})
+            );
+        }
+        job.cancellation.cancel();
+        let (mut output, mut rx, _) = test_output();
+        assert!(
+            stream_media_job(&job, &mut output, &CancellationToken::new(), false)
+                .await
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+        let (mut output, mut rx, material) = test_output();
+        stream_completed_job(
+            &job.job_id,
+            "image_chunk",
+            json!({}),
+            None,
+            false,
+            &mut output,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let frames = decrypt_frames(vec![rx.recv().await.unwrap().unwrap().to_vec()], &material);
+        assert_eq!(frames[0]["data"]["success"], false);
     }
 
     #[tokio::test]
@@ -1188,7 +1284,7 @@ mod tests {
         job.complete(
             "video_chunk",
             json!({"upstream_response_verified":true}),
-            Some(b64),
+            Arc::new(b64),
             true,
         );
 

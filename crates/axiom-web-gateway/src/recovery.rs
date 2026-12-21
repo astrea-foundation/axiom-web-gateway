@@ -119,6 +119,7 @@ pub struct Replay {
     expires: AtomicU64,
     finished: AtomicBool,
     delivered: AtomicBool,
+    initial_detached: AtomicBool,
     _capacity: OwnedSemaphorePermit,
 }
 
@@ -137,6 +138,7 @@ impl Replay {
             expires: AtomicU64::new(crate::now() + 660),
             finished: AtomicBool::new(false),
             delivered: AtomicBool::new(false),
+            initial_detached: AtomicBool::new(false),
             _capacity: capacity,
         }))
     }
@@ -168,7 +170,18 @@ impl Replay {
         self.changed.notify_waiters();
         Subscriber(Arc::clone(self))
     }
-    pub fn detach(&self) {
+    pub fn initial_detached(&self) -> bool {
+        self.initial_detached.load(Ordering::Acquire)
+    }
+    pub fn detach_initial(&self) {
+        if !self.initial_detached.swap(true, Ordering::AcqRel) {
+            self.detach();
+        }
+    }
+    pub async fn replayable(&self) -> bool {
+        !self.expired() && !self.frames.lock().await.unavailable
+    }
+    fn detach(&self) {
         {
             let mut state = self.subscribers.lock().expect("subscriber lock");
             state.0 -= 1;

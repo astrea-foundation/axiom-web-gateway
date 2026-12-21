@@ -7,6 +7,11 @@ No Desktop checkout is required. The official Tinfoil verifier is pinned to
 `31c57af7d7b4fedf1724cb3552924dc6ecebf109`; both upstream replacements in
 `go.mod` are required for its portable dependency graph.
 
+The container publication workflow pins its GitHub Actions to commit IDs and
+discards checkout credentials before running the build. Security updates to TLS,
+certificate roots, resolver or verifier dependencies require a new measured
+gateway build. Rebuild the native verifier from the same reviewed source.
+
 ```sh
 pnpm install --frozen-lockfile
 cargo fmt --all -- --check
@@ -167,12 +172,36 @@ Never send customer media for qualification. Update the shared planner in
 its owning repository and repin the shared crates together. Rebuild the
 measured gateway before relying on a changed budget.
 
+### Durable media sealing
+
+Decoding and sealing a finished artifact runs as blocking work, one artifact at
+a time per process, so large media does not stall other requests. The payload
+is encrypted in place without changing the v1 artifact format. If the artifact
+fails its digest or metadata checks, the job fails instead of completing with
+unverified media. A storage failure alone still leaves the result available to
+live readers. An explicit stop during sealing or upload discards the result.
+
+To measure scheduling with synthetic payloads at both decoded size limits, run
+
+```sh
+cargo test --offline --locked -p axiom-web-gateway profile_media_sealing -- --ignored --nocapture
+```
+
+The fixture validates and pins a session every 5 ms on a single runtime thread
+while sealing runs. For peak memory, run the test binary directly under
+`/usr/bin/time -l` on macOS. It does not measure provider generation, network
+upload or production throughput.
+
 ### Media progress
 
 The shared client also accepts authenticated AstreaAI image-progress frames. The
 ordinary image API drains updates when its caller has no progress consumer, so
 workers that report progress remain compatible with gateway image requests.
 Progress never replaces request binding or authenticated stream completion.
+
+Explicit stops from live sessions and durable status reports drive the same
+bounded provider cleanup so the client can send controller cancellation.
+A subscriber disconnect alone does not cancel a durable job.
 
 The 2048² development image profile accepts 20 MiB image uploads/outputs and a
 128 MiB per-account upload pool so five full-size RGBA references fit. Ordinary
@@ -242,3 +271,11 @@ requested dimensions before converting the JPEG to PNG in the gateway.
 Customer completion requires account settlement. Retrying the same
 settlement can recover a lost acknowledgement. An uncertain provider
 dispatch ends the attempt.
+
+Keep the pilot restricted to existing eligible accounts. The web option
+`disableChutesOverflow` prevents the attempt before provider discovery, and a
+gateway that cannot honor it rejects the operation. Display the authenticated
+provider from the completed image's `usage.providerId`. For Chutes, identify
+hardware and recipient key verification separately from provider-managed serving
+builds and loaded weights. Independent approval of those builds and weights
+would require additional evidence before expansion.
