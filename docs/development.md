@@ -7,6 +7,10 @@ No Desktop checkout is required. The official Tinfoil verifier is pinned to
 `31c57af7d7b4fedf1724cb3552924dc6ecebf109`; both upstream replacements in
 `go.mod` are required for its portable dependency graph.
 
+Security updates to TLS, certificate roots, resolver or verifier dependencies
+require a new measured gateway build. Rebuild the native verifier from the same
+reviewed source.
+
 ```sh
 pnpm install --frozen-lockfile
 cargo fmt --all -- --check
