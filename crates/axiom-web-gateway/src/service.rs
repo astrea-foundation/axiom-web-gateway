@@ -196,6 +196,8 @@ enum Operation {
         #[serde(default)]
         overflow_only: bool,
         #[serde(default)]
+        disable_chutes_overflow: bool,
+        #[serde(default)]
         delivery: Option<crate::durable::DeliverySpec>,
     },
     VideoCapabilities,
@@ -1497,6 +1499,7 @@ enum PreparedMedia {
         quality: Option<ImageQuality>,
         image_queue: bool,
         overflow_only: bool,
+        disable_chutes_overflow: bool,
     },
 }
 
@@ -1657,6 +1660,7 @@ async fn prepare_media(
             quality,
             image_queue,
             overflow_only,
+            disable_chutes_overflow,
             delivery,
         } => {
             prepare_image_media(
@@ -1674,6 +1678,7 @@ async fn prepare_media(
                 quality,
                 image_queue,
                 overflow_only,
+                disable_chutes_overflow,
                 delivery,
             )
             .await
@@ -1762,6 +1767,7 @@ async fn prepare_image_media(
     quality: Option<ImageQuality>,
     image_queue: bool,
     overflow_only: bool,
+    disable_chutes_overflow: bool,
     delivery: Option<crate::durable::DeliverySpec>,
 ) -> Result<AdmittedMedia> {
     let delivery = delivery
@@ -1778,7 +1784,8 @@ async fn prepare_image_media(
     );
     ensure!(
         !overflow_only
-            || (image_queue
+            || (!disable_chutes_overflow
+                && image_queue
                 && (dimensions.is_some() || aspect_ratio.is_some())
                 && references.is_empty()),
         "overflow-only images require the queue, explicit dimensions or aspect ratio, and no references"
@@ -1809,6 +1816,7 @@ async fn prepare_image_media(
             quality,
             image_queue,
             overflow_only,
+            disable_chutes_overflow,
         },
         timeout,
     })
@@ -2116,6 +2124,7 @@ async fn execute_image_media(
         quality,
         image_queue,
         overflow_only,
+        disable_chutes_overflow,
     } = prepared
     else {
         anyhow::bail!("expected image media");
@@ -2143,15 +2152,16 @@ async fn execute_image_media(
     };
     let (sender, receiver) = mpsc::channel(16);
     let future = async {
-        if let Some(image) = Box::pin(try_chutes_image(
-            state,
-            session,
-            &job.job_id,
-            &request,
-            &job.cancellation,
-            &sender,
-        ))
-        .await?
+        if !disable_chutes_overflow
+            && let Some(image) = Box::pin(try_chutes_image(
+                state,
+                session,
+                &job.job_id,
+                &request,
+                &job.cancellation,
+                &sender,
+            ))
+            .await?
         {
             return Ok(Some(image));
         }
@@ -2743,6 +2753,18 @@ mod tests {
             }
         ));
         assert_eq!(legacy.timeout(), Duration::from_secs(600));
+        payload["disable_chutes_overflow"] = json!(true);
+        assert!(matches!(
+            serde_json::from_value::<Operation>(payload.clone()).unwrap(),
+            Operation::Image {
+                disable_chutes_overflow: true,
+                ..
+            }
+        ));
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("disable_chutes_overflow");
         payload["image_queue"] = json!(true);
         let queued: Operation = serde_json::from_value(payload.clone()).unwrap();
         assert!(matches!(

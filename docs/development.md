@@ -246,3 +246,11 @@ requested dimensions before converting the JPEG to PNG in the gateway.
 Customer completion requires account settlement. Retrying the same
 settlement can recover a lost acknowledgement. An uncertain provider
 dispatch ends the attempt.
+
+Keep the pilot restricted to existing eligible accounts. The web option
+`disableChutesOverflow` prevents the attempt before provider discovery, and a
+gateway that cannot honor it rejects the operation. Display the authenticated
+provider from the completed image's `usage.providerId`. For Chutes, identify
+hardware and recipient key verification separately from provider-managed serving
+builds and loaded weights. Independent approval of those builds and weights
+would require additional evidence before expansion.
