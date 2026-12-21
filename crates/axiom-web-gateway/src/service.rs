@@ -1976,11 +1976,16 @@ async fn drain_cancelled_media<T, P>(
     anyhow::bail!("media request cancelled")
 }
 
-struct CompletedMedia {
+enum CompletedMedia {
+    Declined,
+    Generated(GeneratedMedia),
+}
+
+struct GeneratedMedia {
     chunk_kind: &'static str,
     result: Value,
-    media_b64: Option<Zeroizing<String>>,
-    mime_type: Option<&'static str>,
+    media_b64: Zeroizing<String>,
+    mime_type: &'static str,
 }
 
 async fn execute_prepared_media(
@@ -2054,7 +2059,7 @@ async fn execute_video_media(
     );
     let data = Zeroizing::new(std::mem::take(&mut video.data));
     ensure!(
-        data.len() <= MAX_GENERATED_VIDEO_BYTES.div_ceil(3) * 4,
+        !data.is_empty() && data.len() <= MAX_GENERATED_VIDEO_BYTES.div_ceil(3) * 4,
         "video response exceeds limit"
     );
     let length = data.len();
@@ -2063,23 +2068,15 @@ async fn execute_video_media(
         .as_object_mut()
         .context("invalid video metadata")?
         .remove("data");
-    Ok(CompletedMedia {
+    Ok(CompletedMedia::Generated(GeneratedMedia {
         chunk_kind: "video_chunk",
         result: json!({"upstream_response_verified":true,"video":metadata,"video_data_length":length}),
-        media_b64: Some(data),
-        mime_type: Some("video/mp4"),
-    })
+        media_b64: data,
+        mime_type: "video/mp4",
+    }))
 }
 
-fn finalize_image_media(image: Option<GeneratedImage>) -> Result<CompletedMedia> {
-    let Some(mut image) = image else {
-        return Ok(CompletedMedia {
-            chunk_kind: "image_chunk",
-            result: json!({"overflow_admitted":false}),
-            media_b64: None,
-            mime_type: None,
-        });
-    };
+fn finalize_image_media(mut image: GeneratedImage) -> Result<CompletedMedia> {
     ensure!(
         image.evidence.state == SecurityState::Verified && image.usage.response_verified,
         "image response authentication missing"
@@ -2091,7 +2088,7 @@ fn finalize_image_media(image: Option<GeneratedImage>) -> Result<CompletedMedia>
     };
     let data = Zeroizing::new(std::mem::take(&mut image.data));
     ensure!(
-        data.len() <= MAX_GENERATED_IMAGE_BYTES.div_ceil(3) * 4,
+        !data.is_empty() && data.len() <= MAX_GENERATED_IMAGE_BYTES.div_ceil(3) * 4,
         "image response exceeds limit"
     );
     let length = data.len();
@@ -2100,12 +2097,12 @@ fn finalize_image_media(image: Option<GeneratedImage>) -> Result<CompletedMedia>
         .as_object_mut()
         .context("invalid image metadata")?
         .remove("data");
-    Ok(CompletedMedia {
+    Ok(CompletedMedia::Generated(GeneratedMedia {
         chunk_kind: "image_chunk",
         result: json!({"upstream_response_verified":true,"image":metadata,"image_data_length":length}),
-        media_b64: Some(data),
-        mime_type: Some(mime),
-    })
+        media_b64: data,
+        mime_type: mime,
+    }))
 }
 
 async fn execute_image_media(
@@ -2163,24 +2160,23 @@ async fn execute_image_media(
             ))
             .await?
         {
-            return Ok(Some(image));
+            return finalize_image_media(image);
         }
         ensure!(!job.cancellation.is_cancelled(), "image request cancelled");
         if overflow_only {
-            return Ok(None);
+            return Ok(CompletedMedia::Declined);
         }
-        Ok::<_, anyhow::Error>(Some(
+        finalize_image_media(
             session
                 .client
                 .image_request_with_progress(request, sender, job.cancellation.clone())
                 .await?,
-        ))
+        )
     };
-    let image = Box::pin(drive_media_future(
+    Box::pin(drive_media_future(
         state, session, job, delivery, receiver, future,
     ))
-    .await?;
-    finalize_image_media(image)
+    .await
 }
 
 async fn run_media_job(
@@ -2206,19 +2202,20 @@ async fn run_media_job(
     .await;
     release_active(&state, &session.account, &job.job_id, owner).await;
     match work {
-        Ok(Ok(completed)) if !job.cancellation.is_cancelled() => {
+        Ok(Ok(CompletedMedia::Declined)) if !job.cancellation.is_cancelled() => {
+            job.decline();
+            state.media_jobs.lock().await.prune();
+        }
+        Ok(Ok(CompletedMedia::Generated(media))) if !job.cancellation.is_cancelled() => {
             let mut dropbox_uploaded = false;
-            if let (Some(del), Some(media_b64), Some(mime)) = (
-                delivery.as_ref(),
-                completed.media_b64.as_ref(),
-                completed.mime_type,
-            ) && let Ok(raw_bytes) = crate::durable::decode_base64_media(media_b64)
+            if let Some(del) = delivery.as_ref()
+                && let Ok(raw_bytes) = crate::durable::decode_base64_media(&media.media_b64)
                 && let Ok(sealed) =
                     crate::durable::seal_durable_artifact(&crate::durable::SealInput {
                         job_id: &job.job_id,
                         kind: job.kind,
-                        result: &completed.result,
-                        media_mime_type: mime,
+                        result: &media.result,
+                        media_mime_type: media.mime_type,
                         raw_media_bytes: &raw_bytes,
                         delivery_key: &del.delivery_key,
                         authorization_key: &state.authorization_key,
@@ -2236,9 +2233,9 @@ async fn run_media_job(
             }
             drop(delivery);
             job.complete(
-                completed.chunk_kind,
-                completed.result,
-                completed.media_b64,
+                media.chunk_kind,
+                media.result,
+                media.media_b64,
                 dropbox_uploaded,
             );
             state.media_jobs.lock().await.prune();
@@ -3551,6 +3548,54 @@ mod failure_tests {
             proof_slots: Arc::new(Semaphore::new(2)),
             shutdown: CancellationToken::new(),
         })
+    }
+
+    #[tokio::test]
+    async fn overflow_only_images_decline_only_before_dispatch() {
+        let state = test_state(
+            Arc::new(Identity::generate()),
+            Arc::new(crate::recovery::ReplayPool::default()),
+        );
+        let session = tests::fixture_session(1, "account", now());
+        let request = |id: u8, opt_out: bool| {
+            serde_json::from_value::<RpcPayload>(json!({
+                "request_id": format!("{id:032x}"), "op": "image", "model": "fixture",
+                "prompt": "A quiet lake", "dimensions": {"width": 1024, "height": 1024},
+                "image_queue": true, "overflow_only": true, "disable_chutes_overflow": opt_out,
+            }))
+            .unwrap()
+        };
+        assert!(
+            prepare_media(&state, &session, request(1, true), [1; 16])
+                .await
+                .is_err()
+        );
+        assert!(state.active.lock().await.is_empty());
+        for (id, stopped) in [(2, false), (3, true)] {
+            let admitted = prepare_media(&state, &session, request(id, false), [id; 16])
+                .await
+                .unwrap();
+            let job = Arc::clone(&admitted.job);
+            if stopped {
+                job.cancellation.cancel();
+            }
+            run_media_job(
+                Arc::clone(&state),
+                Arc::clone(&session),
+                session.activity.pin(),
+                admitted,
+            )
+            .await;
+            assert!(job.is_finished());
+            assert_eq!(job.is_declined(), !stopped);
+            assert!(state.active.lock().await.is_empty());
+            // The identity stays bound to its first outcome.
+            assert!(
+                prepare_media(&state, &session, request(id, false), [id; 16])
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]

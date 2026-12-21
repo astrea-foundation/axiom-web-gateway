@@ -412,6 +412,9 @@ pub async fn report_failure(
 // ---- Decoupled MediaJob & In-Memory Cache (Layer 1) ----
 
 enum MediaJobState {
+    Declined {
+        finished_at: Instant,
+    },
     Running {
         progress_kind: &'static str,
         latest_progress: Option<Value>,
@@ -459,18 +462,32 @@ impl MediaJob {
         }
     }
 
+    pub fn decline(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = MediaJobState::Declined {
+                finished_at: Instant::now(),
+            };
+            self.version.send_modify(|v| *v += 1);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_declined(&self) -> bool {
+        matches!(*self.state.lock().unwrap(), MediaJobState::Declined { .. })
+    }
+
     pub fn complete(
         &self,
         chunk_kind: &'static str,
         result: Value,
-        media_b64: Option<Zeroizing<String>>,
+        media_b64: Zeroizing<String>,
         dropbox_uploaded: bool,
     ) {
         if let Ok(mut guard) = self.state.lock() {
             *guard = MediaJobState::Completed {
                 chunk_kind,
                 result,
-                media_b64,
+                media_b64: Some(media_b64),
                 dropbox_uploaded,
                 finished_at: Instant::now(),
             };
@@ -495,7 +512,9 @@ impl MediaJob {
         self.state.lock().is_ok_and(|g| {
             matches!(
                 *g,
-                MediaJobState::Completed { .. } | MediaJobState::Failed { .. }
+                MediaJobState::Declined { .. }
+                    | MediaJobState::Completed { .. }
+                    | MediaJobState::Failed { .. }
             )
         })
     }
@@ -533,7 +552,8 @@ impl MediaJobRegistry {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                     {
-                        MediaJobState::Completed { finished_at, .. }
+                        MediaJobState::Declined { finished_at }
+                        | MediaJobState::Completed { finished_at, .. }
                         | MediaJobState::Failed { finished_at, .. } => finished_at,
                         MediaJobState::Running { .. } => Instant::now(),
                     }
@@ -585,7 +605,8 @@ impl MediaJobRegistry {
             };
             match &*guard {
                 MediaJobState::Running { .. } => true,
-                MediaJobState::Completed { finished_at, .. }
+                MediaJobState::Declined { finished_at }
+                | MediaJobState::Completed { finished_at, .. }
                 | MediaJobState::Failed { finished_at, .. } => {
                     now.saturating_duration_since(*finished_at) < COMPLETED_RETENTION
                 }
@@ -628,6 +649,7 @@ impl MediaJobRegistry {
 }
 
 enum JobSnapshot {
+    Declined,
     Running {
         progress_kind: &'static str,
         progress: Option<Value>,
@@ -648,6 +670,7 @@ fn snapshot_job(job: &MediaJob, last_progress_seq: u64) -> Result<JobSnapshot> {
         .lock()
         .map_err(|_| anyhow::anyhow!("job state poisoned"))?;
     Ok(match &*guard {
+        MediaJobState::Declined { .. } => JobSnapshot::Declined,
         MediaJobState::Running {
             progress_kind,
             latest_progress,
@@ -736,6 +759,14 @@ pub async fn stream_media_job(
     loop {
         watch_rx.borrow_and_update();
         match snapshot_job(job, last_progress_seq)? {
+            JobSnapshot::Declined => {
+                return tokio::select! {
+                    biased;
+                    () = stream_disconnect.cancelled() => anyhow::bail!("subscriber disconnected"),
+                    () = job.cancellation.cancelled() => anyhow::bail!("job cancelled"),
+                    res = output.terminal(true, json!({"overflow_admitted": false})) => res,
+                };
+            }
             JobSnapshot::Running {
                 progress_kind,
                 progress,
@@ -1153,6 +1184,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_explicit_decline_sends_success_without_chunks() {
+        let mut registry = MediaJobRegistry::default();
+        let job = registry
+            .insert(
+                "account",
+                &"ab".repeat(16),
+                "image",
+                CancellationToken::new(),
+            )
+            .unwrap();
+        job.decline();
+        registry.prune();
+        assert!(job.is_finished());
+        for first in [true, false] {
+            let (mut output, mut rx, material) = test_output();
+            stream_media_job(&job, &mut output, &CancellationToken::new(), first)
+                .await
+                .unwrap();
+            drop(output);
+            let mut frames = Vec::new();
+            while let Some(item) = rx.recv().await {
+                frames.push(item.unwrap().to_vec());
+            }
+            let decrypted = decrypt_frames(frames, &material);
+            assert_eq!(decrypted.len(), 1 + usize::from(first));
+            let terminal = decrypted.last().unwrap();
+            assert_eq!(terminal["kind"], "terminal");
+            assert_eq!(terminal["data"]["success"], true);
+            assert_eq!(
+                terminal["data"]["result"],
+                json!({"overflow_admitted":false})
+            );
+        }
+        job.cancellation.cancel();
+        let (mut output, mut rx, _) = test_output();
+        assert!(
+            stream_media_job(&job, &mut output, &CancellationToken::new(), false)
+                .await
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+        let (mut output, mut rx, material) = test_output();
+        stream_completed_job(
+            &job.job_id,
+            "image_chunk",
+            json!({}),
+            None,
+            false,
+            &mut output,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let frames = decrypt_frames(vec![rx.recv().await.unwrap().unwrap().to_vec()], &material);
+        assert_eq!(frames[0]["data"]["success"], false);
+    }
+
+    #[tokio::test]
     async fn decoupled_job_survives_subscriber_disconnect_and_resumes_cleanly() {
         let mut reg = MediaJobRegistry::default();
         let job_id = "ab".repeat(16);
@@ -1188,7 +1277,7 @@ mod tests {
         job.complete(
             "video_chunk",
             json!({"upstream_response_verified":true}),
-            Some(b64),
+            b64,
             true,
         );
 
