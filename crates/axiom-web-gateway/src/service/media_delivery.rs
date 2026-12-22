@@ -23,7 +23,7 @@ const TOKEN: &str = "axj_0123456789abcdef0123456789abcdef0123456789a";
 struct Backend {
     origin: String,
     /// Uploads that still fail.
-    outage: AtomicUsize,
+    outage: StdMutex<usize>,
     uploads: AtomicUsize,
     completed: AtomicUsize,
     /// Status of the completion call, unless it is zero.
@@ -47,7 +47,7 @@ async fn backend(outage: usize) -> Arc<Backend> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend = Arc::new(Backend {
         origin: format!("http://{}", listener.local_addr().unwrap()),
-        outage: AtomicUsize::new(outage),
+        outage: StdMutex::new(outage),
         ..Backend::default()
     });
     let app = Router::new()
@@ -88,10 +88,9 @@ async fn backend(outage: usize) -> Arc<Backend> {
             "/put",
             put(|Shared(s): Shared<Arc<Backend>>, _body: Bytes| async move {
                 s.uploads.fetch_add(1, Ordering::SeqCst);
-                let failing = s
-                    .outage
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
-                if failing.is_ok() {
+                let mut remaining = s.outage.lock().unwrap();
+                if *remaining > 0 {
+                    *remaining -= 1;
                     StatusCode::SERVICE_UNAVAILABLE
                 } else {
                     StatusCode::OK
@@ -378,7 +377,7 @@ async fn a_shutdown_stores_finished_results_or_reports_them() {
     assert!(backend.failures.lock().unwrap().is_empty());
 
     // Storage stays unavailable.
-    backend.outage.store(usize::MAX, Ordering::SeqCst);
+    *backend.outage.lock().unwrap() = usize::MAX;
     let second = job(&state, 2).await;
     state.deliveries.spawn({
         let (state, job) = (Arc::clone(&state), Arc::clone(&second));
@@ -416,7 +415,7 @@ async fn waiting_copies_stay_within_one_memory_limit() {
     let third = job(&state, 3).await;
     let third_work = finish(&state, &third);
     eventually(|| first.released.is_cancelled()).await;
-    backend.outage.store(0, Ordering::SeqCst);
+    *backend.outage.lock().unwrap() = 0;
     third_work.await.unwrap();
     assert_eq!(backend.completed.load(Ordering::SeqCst), 1);
     assert!(!first_work.is_finished() && !second_work.is_finished());
