@@ -178,8 +178,21 @@ Decoding and sealing a finished artifact runs as blocking work, one artifact at
 a time per process, so large media does not stall other requests. The payload
 is encrypted in place without changing the v1 artifact format. If the artifact
 fails its digest or metadata checks, the job fails instead of completing with
-unverified media. A storage failure alone still leaves the result available to
-live readers. An explicit stop during sealing or upload discards the result.
+unverified media.
+
+After sealing, connected readers receive the result and the execution permit
+is returned. `delivery.rs` then stores the sealed copy. It repeats failed calls
+with pauses of up to one minute for 30 minutes and uploads the same sealed bytes
+each time. It never repeats the generation. Waiting copies of the whole process
+share 256 MiB. When that is used up, a copy whose result a reader has already
+received gives way first. Without one, the new result stays available to live
+readers for five minutes and has no copy.
+
+If no copy can be stored, the gateway withdraws the result and reports the
+[delivery failure](protocol.md#durable-media-preparation) for up to ten minutes.
+An explicit stop during sealing or upload discards the result. A shutdown ends
+running generations. Finished results have six seconds to be stored, and
+the process then has three more seconds to report the others.
 
 To measure scheduling with synthetic payloads at both decoded size limits, run
 
