@@ -141,6 +141,16 @@ gateway completion. Account authorization and backend billing admission remain
 independent. The gateway's shared inference/openai-compat/secure-client revisions
 must advance together to the tested remotely published Desktop commit.
 
+The shared pin enables `near-snp-nvidia-gateway-v1` exclusively for
+`deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated`. The enclave verifies
+the Intel gateway and each AMD SEV-SNP worker independently, including
+dstack launch, measured service identity, NVIDIA evidence and the signed
+response transcript. The API relays untrusted AMD certificates and CRL data.
+The enclave performs offline AMD appraisal using installed roots. Intel
+`OutOfDate` consent stays disabled. The 1017 offering retains its TDX
+contracts. Use a new measured image to qualify both models through browser
+chat before rollout. See [NEAR worker contracts](https://github.com/astrea-foundation/axiom-desktop/blob/dev/docs/protocols/near-v3.md#near-1214-worker-group).
+
 The current pin also prepares lossy WebP vision copies with a useful quality
 floor, bounds account-local variant caches, and budgets NEAR's encrypted provider
 request at 10 MiB. When the relay lease advertises `relay_request_wire_versions:
