@@ -415,10 +415,12 @@ answers 400 receives the same call without the field. The other answers mean:
 | 400, 413 | Stop and report the failure |
 | Anything else, or none | Repeat with increasing pauses |
 
-A result that cannot be stored is reported as `DELIVERY_FAILED`. Its stage is
-`delivery` when no part of the media was sent to a reader and `delivery_sent`
-otherwise. The gateway reports it only after the live copy has been withdrawn,
-so that no reader can receive the result later. A request refused before the
+A finished result that cannot be stored, or that fails verification before it is
+sealed, is reported as `DELIVERY_FAILED`. Its stage is `delivery` when no part
+of the media was sent to a reader and `delivery_sent` otherwise. The gateway
+reports it only after the live copy has been withdrawn, so that no reader can
+receive the result later. The account API may rely on `delivery` to return the
+charge, so it is never sent for a stopped job. A request refused before the
 generation starts ends its durable job with the refusal code. A repeated request
 never ends the job that already uses its identity.
 

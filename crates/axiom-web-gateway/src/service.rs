@@ -2294,7 +2294,15 @@ async fn fail_media(
     let result = request_failure(error, job.cancellation.is_cancelled());
     job.cancellation.cancel();
     if let Some(del) = delivery {
-        crate::delivery::report_first(state, &job.job_id, &del.job_token, &result, attempt).await;
+        // With an attempt the generation has finished, and no reader has seen
+        // its result.
+        let undelivered = json!({"code": "DELIVERY_FAILED", "stage": "delivery"});
+        let failure = if attempt.is_some() && !job.is_stopped() {
+            &undelivered
+        } else {
+            &result
+        };
+        crate::delivery::report_first(state, &job.job_id, &del.job_token, failure, attempt).await;
     }
     job.fail(result);
     state.media_jobs.lock().await.prune();

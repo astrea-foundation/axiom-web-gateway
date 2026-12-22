@@ -267,6 +267,30 @@ async fn a_result_that_cannot_be_stored_is_a_definite_failure() {
 }
 
 #[tokio::test]
+async fn a_finished_result_that_fails_verification_is_never_delivered() {
+    for stopped in [false, true] {
+        let backend = backend(0).await;
+        let state = gateway(&backend, 1 << 20, Duration::from_secs(20));
+        let job = job(&state, 1).await;
+        let mut changed = media(&"cd".repeat(16));
+        changed.media_b64 = Arc::new(Zeroizing::new(STANDARD.encode(b"changed")));
+        if stopped {
+            job.stop();
+        }
+        finish_media(&state, &job, Some(&delivery()), changed, ()).await;
+        let failures = backend.failures.lock().unwrap().clone();
+        let expected = if stopped {
+            json!(["CANCELLED", null])
+        } else {
+            json!(["DELIVERY_FAILED", "delivery"])
+        };
+        assert_eq!(json!([failures[0]["code"], failures[0]["stage"]]), expected);
+        assert_eq!(backend.uploads.load(Ordering::SeqCst), 0);
+        assert_eq!(read(&job).await[0]["data"]["success"], false);
+    }
+}
+
+#[tokio::test]
 async fn an_undecided_result_is_not_reported_while_a_reader_can_take_it() {
     let backend = backend(usize::MAX).await;
     let state = gateway(&backend, 1 << 20, Duration::from_millis(50));
