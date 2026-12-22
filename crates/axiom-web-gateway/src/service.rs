@@ -42,6 +42,7 @@ use zeroize::Zeroizing;
 pub struct State {
     pub uploads: Mutex<crate::uploads::Uploads>,
     pub media_jobs: Mutex<crate::durable::MediaJobRegistry>,
+    pub deliveries: crate::delivery::Deliveries,
     pub config: Config,
     pub identity: Arc<Identity>,
     pub authorization_key: ed25519_dalek::SigningKey,
@@ -252,6 +253,15 @@ enum Operation {
 }
 
 impl Operation {
+    fn job_token(&self) -> Option<Zeroizing<String>> {
+        match self {
+            Self::Image { delivery, .. } | Self::Video { delivery, .. } => delivery
+                .as_ref()
+                .filter(|spec| spec.valid_job_token())
+                .map(|spec| Zeroizing::new(spec.job_token.clone())),
+            _ => None,
+        }
+    }
     fn timeout(&self) -> Duration {
         match self {
             Self::Video {
@@ -453,6 +463,19 @@ impl State {
             expires_at,
         });
         Ok(Zeroizing::new(token))
+    }
+    /// Drop a rejected lease so that the next call obtains another one. Returns
+    /// false for a recent lease: the rejection was not about its age.
+    pub async fn renew_lease(&self) -> bool {
+        let mut lease = self.lease.lock().await;
+        if lease
+            .as_ref()
+            .is_some_and(|current| current.expires_at > now() + 180)
+        {
+            return false;
+        }
+        *lease = None;
+        true
     }
     fn sign(&self, domain: &[u8], body: &[u8]) -> String {
         hex::encode(
@@ -1223,7 +1246,7 @@ async fn cancel_owned(state: &State, session: &Session, target_request_id: &str)
         .await
         .get(&session.account, target_request_id)
     {
-        job.cancellation.cancel();
+        job.stop();
         cancelled = true;
     }
     if !cancelled {
@@ -1900,7 +1923,7 @@ where
         .await
         .unwrap_or(false)
     {
-        job.cancellation.cancel();
+        job.stop();
         anyhow::bail!("media request cancelled");
     }
     tokio::pin!(future);
@@ -1945,7 +1968,7 @@ where
                     .await
                     .unwrap_or(false)
                     {
-                        job.cancellation.cancel();
+                        job.stop();
                         break;
                     }
                 }
@@ -1962,7 +1985,7 @@ where
                     .await
                     .unwrap_or(false)
                 {
-                    job.cancellation.cancel();
+                    job.stop();
                     break;
                 }
             }
@@ -2203,9 +2226,9 @@ async fn seal_job(
     let encoded = Arc::clone(&media.media_b64);
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        ensure!(!job.cancellation.is_cancelled(), "media cancelled");
+        ensure!(!job.is_stopped(), "media cancelled");
         let raw = crate::durable::decode_base64_media(&encoded)?;
-        ensure!(!job.cancellation.is_cancelled(), "media cancelled");
+        ensure!(!job.is_stopped(), "media cancelled");
         crate::durable::seal_durable_artifact(&crate::durable::SealInput {
             job_id: &job.job_id,
             kind: job.kind,
@@ -2234,69 +2257,131 @@ async fn run_media_job(
         prepared,
         timeout,
     } = admitted;
-    let _permit = permit;
-    let _activity = activity;
     let work = Box::pin(tokio::time::timeout(
         timeout,
         execute_prepared_media(&state, &session, &job, delivery.as_ref(), prepared),
     ))
     .await;
     release_active(&state, &session.account, &job.job_id, owner).await;
-    let work = match work {
-        Ok(Ok(CompletedMedia::Generated(media))) => {
-            let upload = async {
-                let Some(del) = delivery.as_ref() else {
-                    return Ok(false);
-                };
-                let sealed = seal_job(&state, &job, del, &media).await?;
-                ensure!(!job.cancellation.is_cancelled(), "media cancelled");
-                Ok::<_, anyhow::Error>(
-                    crate::durable::upload_and_complete(
-                        &state,
-                        &job.job_id,
-                        &del.job_token,
-                        &sealed,
-                    )
-                    .await
-                    .unwrap_or(false),
-                )
-            };
-            let uploaded = tokio::select! {
-                biased;
-                () = job.cancellation.cancelled() => Err(anyhow::anyhow!("media cancelled")),
-                result = upload => result,
-            };
-            Ok(uploaded.map(|uploaded| (CompletedMedia::Generated(media), uploaded)))
-        }
-        other => other.map(|r| r.map(|outcome| (outcome, false))),
-    };
+    let slot = (permit, activity);
     match work {
-        Ok(Ok((outcome, uploaded))) if !job.cancellation.is_cancelled() => {
-            match outcome {
-                CompletedMedia::Declined => job.decline(),
-                CompletedMedia::Generated(media) => {
-                    job.complete(media.chunk_kind, media.result, media.media_b64, uploaded);
-                }
+        Ok(Ok(CompletedMedia::Generated(media))) => {
+            finish_media(&state, &job, delivery.as_ref(), media, slot).await;
+        }
+        Ok(Ok(CompletedMedia::Declined)) if !job.cancellation.is_cancelled() => {
+            if let Some(del) = delivery.as_ref() {
+                let failure = json!({"code": "OVERFLOW_DECLINED", "stage": "capacity"});
+                crate::delivery::report_first(&state, &job.job_id, &del.job_token, &failure, None)
+                    .await;
             }
+            job.decline();
             state.media_jobs.lock().await.prune();
         }
         failure => {
-            let error = match &failure {
-                Ok(Err(error)) => Some(error),
-                _ => None,
-            };
-            let result = request_failure(error, job.cancellation.is_cancelled());
-            job.cancellation.cancel();
-            if let Some(del) = delivery.as_ref() {
-                let _ =
-                    crate::durable::report_failure(&state, &job.job_id, &del.job_token, &result)
-                        .await;
-            }
-            drop(delivery);
-            job.fail(result);
-            state.media_jobs.lock().await.prune();
+            let error = failure.ok().and_then(Result::err);
+            fail_media(&state, &job, delivery.as_ref(), error.as_ref(), None).await;
         }
     }
+}
+
+async fn fail_media(
+    state: &Arc<State>,
+    job: &crate::durable::MediaJob,
+    delivery: Option<&crate::durable::DeliveryConfig>,
+    error: Option<&anyhow::Error>,
+    attempt: Option<&str>,
+) {
+    let result = request_failure(error, job.cancellation.is_cancelled());
+    job.cancellation.cancel();
+    if let Some(del) = delivery {
+        // With an attempt the generation has finished, and no reader has seen
+        // its result.
+        let undelivered = json!({"code": "DELIVERY_FAILED", "stage": "delivery"});
+        let failure = if attempt.is_some() && !job.is_stopped() {
+            &undelivered
+        } else {
+            &result
+        };
+        crate::delivery::report_first(state, &job.job_id, &del.job_token, failure, attempt).await;
+    }
+    job.fail(result);
+    state.media_jobs.lock().await.prune();
+}
+
+/// Hand a generated result to connected readers, then store its encrypted
+/// copy. A shutdown ends generations, but not the delivery of finished ones.
+async fn finish_media<S>(
+    state: &Arc<State>,
+    job: &Arc<crate::durable::MediaJob>,
+    delivery: Option<&crate::durable::DeliveryConfig>,
+    media: GeneratedMedia,
+    slot: S,
+) {
+    use crate::durable::BackupCopy;
+    let attempt = media.result[job.kind]["usage"]["requestId"]
+        .as_str()
+        .filter(|id| crate::durable::valid_job_id(id))
+        .map(str::to_owned);
+    // Sealing also verifies the result, so it comes before any delivery.
+    let sealed = match delivery {
+        Some(del) => tokio::select! {
+            biased;
+            () = job.released.cancelled() => Err(anyhow::anyhow!("media cancelled")),
+            sealed = seal_job(state, job, del, &media) => sealed.map(Some),
+        },
+        None => Ok(None),
+    };
+    let sealed = match sealed {
+        Ok(sealed) if !job.is_stopped() => sealed,
+        other => {
+            fail_media(
+                state,
+                job,
+                delivery,
+                other.err().as_ref(),
+                attempt.as_deref(),
+            )
+            .await;
+            return;
+        }
+    };
+    let copy = sealed.as_ref().map_or(BackupCopy::None, |sealed| {
+        BackupCopy::Pending(sealed.ciphertext_size)
+    });
+    job.complete(media.chunk_kind, media.result, media.media_b64, copy);
+    drop(slot);
+    state.media_jobs.lock().await.prune();
+    if let (Some(del), Some(sealed)) = (delivery, sealed) {
+        crate::delivery::deliver(state, job, del, sealed, attempt.as_deref()).await;
+    }
+}
+
+/// Whether a refused request leaves its durable job without an owner here. A
+/// repeated request must never end the job that already uses its identity.
+async fn refuse_durable_job(
+    state: &State,
+    session: &Session,
+    request_id: &str,
+    kind: &'static str,
+    error: &anyhow::Error,
+    failure: &Value,
+) -> bool {
+    if !crate::durable::valid_job_id(request_id) {
+        return false;
+    }
+    // Only a failed upload binding undoes an admission of this same request.
+    if !matches!(
+        error.downcast_ref::<RequestPhase>(),
+        Some(RequestPhase::UploadBinding)
+    ) && session.requests.lock().await.contains_key(request_id)
+    {
+        return false;
+    }
+    state
+        .media_jobs
+        .lock()
+        .await
+        .refuse(&session.account, request_id, kind, failure.clone())
 }
 
 async fn media_rpc_response(
@@ -2317,9 +2402,16 @@ async fn media_rpc_response(
     let nonce = reply.nonce_hex.clone();
     let request_id = payload.request_id.clone();
     let owner = rand::random::<[u8; 16]>();
+    let job_token = payload.operation.job_token();
     let admitted = match prepare_media(state, session, payload, owner).await {
         Ok(v) => v,
         Err(error) => {
+            let failure = request_failure(Some(&error), false);
+            if let Some(token) = job_token
+                && refuse_durable_job(state, session, &request_id, kind, &error, &failure).await
+            {
+                crate::delivery::report_first(state, &request_id, &token, &failure, None).await;
+            }
             let (sender, receiver) = mpsc::channel(2);
             let mut output = Output {
                 replay: None,
@@ -2329,9 +2421,7 @@ async fn media_rpc_response(
                 request_id,
                 sequence: 0,
             };
-            let _ = output
-                .terminal(false, request_failure(Some(&error), false))
-                .await;
+            let _ = output.terminal(false, failure).await;
             return encrypted_response(
                 &nonce,
                 Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(receiver)),
@@ -2341,7 +2431,7 @@ async fn media_rpc_response(
 
     let job = Arc::clone(&admitted.job);
     let stream_activity = session.activity.pin();
-    tokio::spawn(run_media_job(
+    state.deliveries.spawn(run_media_job(
         Arc::clone(state),
         Arc::clone(session),
         activity,
@@ -3625,6 +3715,7 @@ mod failure_tests {
         Arc::new(State {
             uploads: Mutex::new(crate::uploads::Uploads::default()),
             media_jobs: Mutex::new(crate::durable::MediaJobRegistry::default()),
+            deliveries: crate::delivery::Deliveries::default(),
             config,
             identity,
             authorization_key: auth_key,
@@ -3722,7 +3813,7 @@ mod failure_tests {
         media.media_b64 = Arc::new(Zeroizing::new(STANDARD.encode(b"changed")));
         assert!(seal_job(&state, &job, &delivery, &media).await.is_err());
         media.media_b64 = Arc::new(Zeroizing::new(STANDARD.encode(b"fixture")));
-        job.cancellation.cancel();
+        job.stop();
         assert!(seal_job(&state, &job, &delivery, &media).await.is_err());
     }
 
@@ -4032,6 +4123,7 @@ mod failure_tests {
         let state = Arc::new(State {
             uploads: Mutex::new(crate::uploads::Uploads::default()),
             media_jobs: Mutex::new(crate::durable::MediaJobRegistry::default()),
+            deliveries: crate::delivery::Deliveries::default(),
             config: test_config(),
             identity,
             authorization_key: auth_key,
@@ -4274,5 +4366,7 @@ mod failure_tests {
     }
 }
 
+#[cfg(test)]
+mod media_delivery;
 #[cfg(test)]
 mod upload_interop;

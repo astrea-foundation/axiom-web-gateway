@@ -241,9 +241,10 @@ worker and authenticates image responses and billing receipts. Omitted dimension
 use that worker's signed default, currently 2048 by 2048 for AstreaAI.
 
 Each chat or media operation holds one execution permit, including while
-queued. The controller enforces plan limits and the gateway also limits each
-account to 24 active operations. The instance's `max_concurrency` remains a
-hard cap. One quarter of its permits (rounded up, leaving at least one
+queued. A media operation returns its permit once the result is sealed and
+available to connected readers. The controller enforces plan limits and the
+gateway also limits each account to 24 active operations. The instance's
+`max_concurrency` remains a hard cap. One quarter of its permits (rounded up, leaving at least one
 shared permit) are reserved for paid accounts. At 64, all accounts can
 use the first 48 and only paid accounts can use the other 16.
 
@@ -396,6 +397,32 @@ For durable image and video requests the SDK reports a
 fails before the generation RPC. The caller can retire that unused reservation.
 An interruption after the RPC starts can leave a live job. Recover it using
 its original request identity and delivery key without dispatching it again.
+
+A connected reader receives the finished result as soon as it is sealed. The
+gateway stores the encrypted copy in the background. A reader that arrives
+after the live copy has expired receives `durable_dropbox_ready` and follows the
+job through the account API, which reports `running` until the copy is stored.
+
+The signed job calls to the account API carry `request_id`, the authenticated
+provider attempt of the result, in `upload-grant` and `fail`. A backend that
+answers 400 receives the same call without the field. The other answers mean:
+
+| Answer | Gateway |
+| --- | --- |
+| 409 | The job has ended. Stop without a report |
+| 401 | Renew a lease older than one minute and repeat. With a recent lease, treat the job as ended |
+| 422 on `complete` | Upload the sealed copy again |
+| 400, 413 | Stop and report the failure |
+| Anything else, or none | Repeat with increasing pauses |
+
+A finished result that cannot be stored, or that fails verification before it is
+sealed, is reported as `DELIVERY_FAILED`. Its stage is `delivery` when no part
+of the media was sent to a reader and `delivery_sent` otherwise. The gateway
+reports it only after the live copy has been withdrawn, so that no reader can
+receive the result later. The account API may rely on `delivery` to return the
+charge, so it is never sent for a stopped job. A request refused before the
+generation starts ends its durable job with the refusal code. A repeated request
+never ends the job that already uses its identity.
 
 The optional image creation flag `disable_chutes_overflow: true`
 (`ImageOptions.disableChutesOverflow`) excludes the Chutes pilot before
