@@ -257,7 +257,7 @@ dependencies = [
 [[package]]
 name = "axiom-direct-verifier"
 version = "0.1.0"
-source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=b052a5d4a0d9898cc32d3c5d12766737a77840d0#b052a5d4a0d9898cc32d3c5d12766737a77840d0"
+source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=555303ef3819babfd59be0478aebc9ef1ea39ec9#555303ef3819babfd59be0478aebc9ef1ea39ec9"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -298,7 +298,7 @@ dependencies = [
 [[package]]
 name = "axiom-inference"
 version = "0.1.0"
-source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=b052a5d4a0d9898cc32d3c5d12766737a77840d0#b052a5d4a0d9898cc32d3c5d12766737a77840d0"
+source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=555303ef3819babfd59be0478aebc9ef1ea39ec9#555303ef3819babfd59be0478aebc9ef1ea39ec9"
 dependencies = [
  "base64 0.22.1",
  "schemars 1.2.2",
@@ -309,7 +309,7 @@ dependencies = [
 [[package]]
 name = "axiom-openai-compat"
 version = "0.1.0"
-source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=b052a5d4a0d9898cc32d3c5d12766737a77840d0#b052a5d4a0d9898cc32d3c5d12766737a77840d0"
+source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=555303ef3819babfd59be0478aebc9ef1ea39ec9#555303ef3819babfd59be0478aebc9ef1ea39ec9"
 dependencies = [
  "axiom-inference",
  "serde",
@@ -320,7 +320,7 @@ dependencies = [
 [[package]]
 name = "axiom-pool-client"
 version = "0.1.0"
-source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=b052a5d4a0d9898cc32d3c5d12766737a77840d0#b052a5d4a0d9898cc32d3c5d12766737a77840d0"
+source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=555303ef3819babfd59be0478aebc9ef1ea39ec9#555303ef3819babfd59be0478aebc9ef1ea39ec9"
 dependencies = [
  "anyhow",
  "axiom-pool-protocol",
@@ -343,7 +343,7 @@ dependencies = [
 [[package]]
 name = "axiom-pool-protocol"
 version = "0.1.0"
-source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=b052a5d4a0d9898cc32d3c5d12766737a77840d0#b052a5d4a0d9898cc32d3c5d12766737a77840d0"
+source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=555303ef3819babfd59be0478aebc9ef1ea39ec9#555303ef3819babfd59be0478aebc9ef1ea39ec9"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -367,7 +367,7 @@ dependencies = [
 [[package]]
 name = "axiom-secure-client"
 version = "0.1.0"
-source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=b052a5d4a0d9898cc32d3c5d12766737a77840d0#b052a5d4a0d9898cc32d3c5d12766737a77840d0"
+source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=555303ef3819babfd59be0478aebc9ef1ea39ec9#555303ef3819babfd59be0478aebc9ef1ea39ec9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1400,7 +1400,7 @@ dependencies = [
 [[package]]
 name = "dstack-types"
 version = "0.6.8"
-source = "git+https://github.com/Dstack-TEE/dstack?rev=5c93a28b3ee73f0da5c74686d4d80425afcf78bf#5c93a28b3ee73f0da5c74686d4d80425afcf78bf"
+source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=555303ef3819babfd59be0478aebc9ef1ea39ec9#555303ef3819babfd59be0478aebc9ef1ea39ec9"
 dependencies = [
  "ciborium",
  "hex",
@@ -3943,7 +3943,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
 dependencies = [
  "annotate-snippets",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -4193,7 +4193,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 [[package]]
 name = "size-parser"
 version = "0.6.8"
-source = "git+https://github.com/Dstack-TEE/dstack?rev=5c93a28b3ee73f0da5c74686d4d80425afcf78bf#5c93a28b3ee73f0da5c74686d4d80425afcf78bf"
+source = "git+https://github.com/astrea-foundation/axiom-desktop.git?rev=555303ef3819babfd59be0478aebc9ef1ea39ec9#555303ef3819babfd59be0478aebc9ef1ea39ec9"
 dependencies = [
  "anyhow",
  "serde",

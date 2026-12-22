@@ -54,7 +54,9 @@ Runtime bases are digest-pinned. Package installation is not claimed to be
 byte-for-byte reproducible; the measured immutable image covers installed bytes.
 
 The shared client pin also supplies its owned SNP/NVIDIA verifier source bundle.
-Keep all three shared crate revisions synchronized. The current stack uses
+Keep all three shared crate revisions synchronized. The shared client rejects
+blank image and video prompts and prompts larger than 8,192 UTF-8 bytes before
+reserving a job. The current stack uses
 AstreaAI for image generation and selects its image adapter from the selected
 chat model's curated `uncensored` tag. Updating the source pin takes effect in
 the running gateway only after a separately qualified measured release.
