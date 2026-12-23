@@ -1,6 +1,7 @@
 mod admission;
 mod attestation;
 mod chutes_image;
+mod delivery;
 mod durable;
 mod lifecycle;
 mod previews;
@@ -239,6 +240,7 @@ async fn run() -> Result<()> {
         uploads: Mutex::new(uploads::Uploads::default()),
         replays: Arc::new(recovery::ReplayPool::default()),
         media_jobs: Mutex::new(durable::MediaJobRegistry::default()),
+        deliveries: delivery::Deliveries::default(),
         lease: Mutex::new(None),
         shutdown: shutdown.clone(),
     });
@@ -310,6 +312,7 @@ async fn run() -> Result<()> {
         .with_graceful_shutdown(shutdown.clone().cancelled_owned())
         .await?;
     shutdown.cancel();
+    state.deliveries.finish().await;
     refresh.await??;
     upload_cleanup.await?;
     Ok(())

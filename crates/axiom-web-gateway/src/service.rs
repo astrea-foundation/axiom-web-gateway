@@ -42,6 +42,7 @@ use zeroize::Zeroizing;
 pub struct State {
     pub uploads: Mutex<crate::uploads::Uploads>,
     pub media_jobs: Mutex<crate::durable::MediaJobRegistry>,
+    pub deliveries: crate::delivery::Deliveries,
     pub config: Config,
     pub identity: Arc<Identity>,
     pub authorization_key: ed25519_dalek::SigningKey,
@@ -196,6 +197,8 @@ enum Operation {
         #[serde(default)]
         overflow_only: bool,
         #[serde(default)]
+        disable_chutes_overflow: bool,
+        #[serde(default)]
         delivery: Option<crate::durable::DeliverySpec>,
     },
     VideoCapabilities,
@@ -250,6 +253,15 @@ enum Operation {
 }
 
 impl Operation {
+    fn job_token(&self) -> Option<Zeroizing<String>> {
+        match self {
+            Self::Image { delivery, .. } | Self::Video { delivery, .. } => delivery
+                .as_ref()
+                .filter(|spec| spec.valid_job_token())
+                .map(|spec| Zeroizing::new(spec.job_token.clone())),
+            _ => None,
+        }
+    }
     fn timeout(&self) -> Duration {
         match self {
             Self::Video {
@@ -451,6 +463,19 @@ impl State {
             expires_at,
         });
         Ok(Zeroizing::new(token))
+    }
+    /// Drop a rejected lease so that the next call obtains another one. Returns
+    /// false for a recent lease: the rejection was not about its age.
+    pub async fn renew_lease(&self) -> bool {
+        let mut lease = self.lease.lock().await;
+        if lease
+            .as_ref()
+            .is_some_and(|current| current.expires_at > now() + 180)
+        {
+            return false;
+        }
+        *lease = None;
+        true
     }
     fn sign(&self, domain: &[u8], body: &[u8]) -> String {
         hex::encode(
@@ -912,7 +937,7 @@ async fn standard_rpc_response(
         let mut output = Output {
             replay: buffer,
             reply,
-            sender,
+            sender: Some(sender),
             digest: Sha256::new(),
             request_id: payload.request_id.clone(),
             sequence: 0,
@@ -923,8 +948,9 @@ async fn standard_rpc_response(
         );
         let result = if let Some(log) = producer_replay {
             tokio::select! {
-                result = work => result,
+                biased;
                 () = log.abandoned() => { cancellation.cancel(); Ok(Err(anyhow::anyhow!("reply subscriber grace expired"))) }
+                result = work => result,
             }
         } else {
             work.await
@@ -1107,7 +1133,7 @@ async fn resume_response(
         let mut output = Output {
             replay: None,
             reply,
-            sender,
+            sender: Some(sender),
             digest: Sha256::new(),
             request_id: target_id,
             sequence: 0,
@@ -1140,6 +1166,7 @@ impl futures_util::Stream for CancelStream {
         if matches!(poll, std::task::Poll::Ready(None))
             && let Some(log) = &self.replay
             && log.is_finished()
+            && !log.initial_detached()
         {
             log.mark_delivered();
         }
@@ -1149,7 +1176,7 @@ impl futures_util::Stream for CancelStream {
 impl Drop for CancelStream {
     fn drop(&mut self) {
         if let Some(log) = &self.replay {
-            log.detach();
+            log.detach_initial();
         } else {
             self.cancellation.cancel();
         }
@@ -1159,7 +1186,7 @@ impl Drop for CancelStream {
 pub(crate) struct Output {
     pub(crate) replay: Option<Arc<crate::recovery::Replay>>,
     pub(crate) reply: Reply,
-    pub(crate) sender: mpsc::Sender<std::result::Result<Bytes, std::io::Error>>,
+    pub(crate) sender: Option<mpsc::Sender<std::result::Result<Bytes, std::io::Error>>>,
     pub(crate) digest: Sha256,
     pub(crate) request_id: String,
     pub(crate) sequence: u64,
@@ -1175,20 +1202,24 @@ impl Output {
             log.append(&frame).await?;
         }
         self.sequence += 1;
-        tokio::time::timeout(
-            Duration::from_secs(30),
-            self.sender.send(Ok(Bytes::from(bytes))),
-        )
-        .await
-        .context("browser backpressure deadline")?
-        .map_err(|_| anyhow::anyhow!("browser disconnected"))
-        .or_else(|error| {
-            if self.replay.is_some() {
-                Ok(())
-            } else {
-                Err(error)
+        if let Some(sender) = &self.sender {
+            let sent =
+                tokio::time::timeout(Duration::from_secs(30), sender.send(Ok(Bytes::from(bytes))))
+                    .await;
+            if matches!(sent, Ok(Ok(()))) {
+                return Ok(());
             }
-        })
+        }
+        // The original stream must end without a terminal. Only the retained
+        // transcript can continue, and only while every frame remains available.
+        let log = self
+            .replay
+            .as_ref()
+            .context("browser disconnected or stalled")?;
+        ensure!(log.replayable().await, "response recovery unavailable");
+        log.detach_initial();
+        self.sender = None;
+        Ok(())
     }
     pub(crate) async fn terminal(&mut self, success: bool, result: Value) -> Result<()> {
         let digest = hex::encode(self.digest.clone().finalize());
@@ -1215,7 +1246,7 @@ async fn cancel_owned(state: &State, session: &Session, target_request_id: &str)
         .await
         .get(&session.account, target_request_id)
     {
-        job.cancellation.cancel();
+        job.stop();
         cancelled = true;
     }
     if !cancelled {
@@ -1497,6 +1528,7 @@ enum PreparedMedia {
         quality: Option<ImageQuality>,
         image_queue: bool,
         overflow_only: bool,
+        disable_chutes_overflow: bool,
     },
 }
 
@@ -1657,6 +1689,7 @@ async fn prepare_media(
             quality,
             image_queue,
             overflow_only,
+            disable_chutes_overflow,
             delivery,
         } => {
             prepare_image_media(
@@ -1674,6 +1707,7 @@ async fn prepare_media(
                 quality,
                 image_queue,
                 overflow_only,
+                disable_chutes_overflow,
                 delivery,
             )
             .await
@@ -1762,6 +1796,7 @@ async fn prepare_image_media(
     quality: Option<ImageQuality>,
     image_queue: bool,
     overflow_only: bool,
+    disable_chutes_overflow: bool,
     delivery: Option<crate::durable::DeliverySpec>,
 ) -> Result<AdmittedMedia> {
     let delivery = delivery
@@ -1778,7 +1813,8 @@ async fn prepare_image_media(
     );
     ensure!(
         !overflow_only
-            || (image_queue
+            || (!disable_chutes_overflow
+                && image_queue
                 && (dimensions.is_some() || aspect_ratio.is_some())
                 && references.is_empty()),
         "overflow-only images require the queue, explicit dimensions or aspect ratio, and no references"
@@ -1809,6 +1845,7 @@ async fn prepare_image_media(
             quality,
             image_queue,
             overflow_only,
+            disable_chutes_overflow,
         },
         timeout,
     })
@@ -1868,7 +1905,6 @@ async fn drive_media_future<T, P, Fut>(
     session: &Session,
     job: &crate::durable::MediaJob,
     delivery: Option<&crate::durable::DeliveryConfig>,
-    allow_long_queue: bool,
     mut receiver: mpsc::Receiver<P>,
     future: Fut,
 ) -> Result<T>
@@ -1887,7 +1923,7 @@ where
         .await
         .unwrap_or(false)
     {
-        job.cancellation.cancel();
+        job.stop();
         anyhow::bail!("media request cancelled");
     }
     tokio::pin!(future);
@@ -1901,13 +1937,8 @@ where
     heartbeat.tick().await;
     loop {
         tokio::select! {
-            () = job.cancellation.cancelled() => {
-                if allow_long_queue {
-                    // Let the client release its controller position on cancellation.
-                    let _ = tokio::time::timeout(Duration::from_secs(5), &mut future).await;
-                }
-                anyhow::bail!("media request cancelled");
-            }
+            biased;
+            () = job.cancellation.cancelled() => break,
             result = &mut future => return result.context(RequestPhase::UpstreamExchange),
             Some(progress) = receiver.recv() => {
                 let value = serde_json::to_value(progress)?;
@@ -1937,8 +1968,8 @@ where
                     .await
                     .unwrap_or(false)
                     {
-                        job.cancellation.cancel();
-                        anyhow::bail!("media request cancelled");
+                        job.stop();
+                        break;
                     }
                 }
             }
@@ -1954,19 +1985,36 @@ where
                     .await
                     .unwrap_or(false)
                 {
-                    job.cancellation.cancel();
-                    anyhow::bail!("media request cancelled");
+                    job.stop();
+                    break;
                 }
             }
         }
     }
+    // The pool client owns the reservation ID. Give both queued and already
+    // dispatched calls a chance to send their authenticated control request.
+    drain_cancelled_media(receiver, &mut future).await
 }
 
-struct CompletedMedia {
+async fn drain_cancelled_media<T, P>(
+    mut receiver: mpsc::Receiver<P>,
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    receiver.close();
+    let _ = tokio::time::timeout(Duration::from_secs(5), future).await;
+    anyhow::bail!("media request cancelled")
+}
+
+enum CompletedMedia {
+    Declined,
+    Generated(GeneratedMedia),
+}
+
+struct GeneratedMedia {
     chunk_kind: &'static str,
     result: Value,
-    media_b64: Option<Zeroizing<String>>,
-    mime_type: Option<&'static str>,
+    media_b64: Arc<Zeroizing<String>>,
+    mime_type: &'static str,
 }
 
 async fn execute_prepared_media(
@@ -2030,7 +2078,6 @@ async fn execute_video_media(
         session,
         job,
         delivery,
-        video_queue,
         receiver,
         async move { future.await.map_err(anyhow::Error::from) },
     ))
@@ -2041,7 +2088,7 @@ async fn execute_video_media(
     );
     let data = Zeroizing::new(std::mem::take(&mut video.data));
     ensure!(
-        data.len() <= MAX_GENERATED_VIDEO_BYTES.div_ceil(3) * 4,
+        !data.is_empty() && data.len() <= MAX_GENERATED_VIDEO_BYTES.div_ceil(3) * 4,
         "video response exceeds limit"
     );
     let length = data.len();
@@ -2050,23 +2097,15 @@ async fn execute_video_media(
         .as_object_mut()
         .context("invalid video metadata")?
         .remove("data");
-    Ok(CompletedMedia {
+    Ok(CompletedMedia::Generated(GeneratedMedia {
         chunk_kind: "video_chunk",
         result: json!({"upstream_response_verified":true,"video":metadata,"video_data_length":length}),
-        media_b64: Some(data),
-        mime_type: Some("video/mp4"),
-    })
+        media_b64: Arc::new(data),
+        mime_type: "video/mp4",
+    }))
 }
 
-fn finalize_image_media(image: Option<GeneratedImage>) -> Result<CompletedMedia> {
-    let Some(mut image) = image else {
-        return Ok(CompletedMedia {
-            chunk_kind: "image_chunk",
-            result: json!({"overflow_admitted":false}),
-            media_b64: None,
-            mime_type: None,
-        });
-    };
+fn finalize_image_media(mut image: GeneratedImage) -> Result<CompletedMedia> {
     ensure!(
         image.evidence.state == SecurityState::Verified && image.usage.response_verified,
         "image response authentication missing"
@@ -2078,7 +2117,7 @@ fn finalize_image_media(image: Option<GeneratedImage>) -> Result<CompletedMedia>
     };
     let data = Zeroizing::new(std::mem::take(&mut image.data));
     ensure!(
-        data.len() <= MAX_GENERATED_IMAGE_BYTES.div_ceil(3) * 4,
+        !data.is_empty() && data.len() <= MAX_GENERATED_IMAGE_BYTES.div_ceil(3) * 4,
         "image response exceeds limit"
     );
     let length = data.len();
@@ -2087,12 +2126,12 @@ fn finalize_image_media(image: Option<GeneratedImage>) -> Result<CompletedMedia>
         .as_object_mut()
         .context("invalid image metadata")?
         .remove("data");
-    Ok(CompletedMedia {
+    Ok(CompletedMedia::Generated(GeneratedMedia {
         chunk_kind: "image_chunk",
         result: json!({"upstream_response_verified":true,"image":metadata,"image_data_length":length}),
-        media_b64: Some(data),
-        mime_type: Some(mime),
-    })
+        media_b64: Arc::new(data),
+        mime_type: mime,
+    }))
 }
 
 async fn execute_image_media(
@@ -2111,6 +2150,7 @@ async fn execute_image_media(
         quality,
         image_queue,
         overflow_only,
+        disable_chutes_overflow,
     } = prepared
     else {
         anyhow::bail!("expected image media");
@@ -2138,40 +2178,69 @@ async fn execute_image_media(
     };
     let (sender, receiver) = mpsc::channel(16);
     let future = async {
-        if let Some(image) = Box::pin(try_chutes_image(
-            state,
-            session,
-            &job.job_id,
-            &request,
-            &job.cancellation,
-            &sender,
-        ))
-        .await?
+        if !disable_chutes_overflow
+            && let Some(image) = Box::pin(try_chutes_image(
+                state,
+                session,
+                &job.job_id,
+                &request,
+                &job.cancellation,
+                &sender,
+            ))
+            .await?
         {
-            return Ok(Some(image));
+            return finalize_image_media(image);
         }
         ensure!(!job.cancellation.is_cancelled(), "image request cancelled");
         if overflow_only {
-            return Ok(None);
+            return Ok(CompletedMedia::Declined);
         }
-        Ok::<_, anyhow::Error>(Some(
+        finalize_image_media(
             session
                 .client
                 .image_request_with_progress(request, sender, job.cancellation.clone())
                 .await?,
-        ))
+        )
     };
-    let image = Box::pin(drive_media_future(
-        state,
-        session,
-        job,
-        delivery,
-        image_queue,
-        receiver,
-        future,
+    Box::pin(drive_media_future(
+        state, session, job, delivery, receiver, future,
     ))
-    .await?;
-    finalize_image_media(image)
+    .await
+}
+
+// One maximum-size decode and seal at a time per process. The blocking
+// task owns the permit even after cancellation drops its async waiter.
+async fn seal_job(
+    state: &Arc<State>,
+    job: &Arc<crate::durable::MediaJob>,
+    delivery: &crate::durable::DeliveryConfig,
+    media: &GeneratedMedia,
+) -> Result<crate::durable::SealedArtifact> {
+    static SLOTS: Semaphore = Semaphore::const_new(1);
+    let permit = SLOTS.acquire().await?;
+    let state = Arc::clone(state);
+    let job = Arc::clone(job);
+    let key = delivery.delivery_key.clone();
+    let result = media.result.clone();
+    let mime = media.mime_type;
+    let encoded = Arc::clone(&media.media_b64);
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        ensure!(!job.is_stopped(), "media cancelled");
+        let raw = crate::durable::decode_base64_media(&encoded)?;
+        ensure!(!job.is_stopped(), "media cancelled");
+        crate::durable::seal_durable_artifact(&crate::durable::SealInput {
+            job_id: &job.job_id,
+            kind: job.kind,
+            result: &result,
+            media_mime_type: mime,
+            raw_media_bytes: &raw,
+            delivery_key: &key,
+            authorization_key: &state.authorization_key,
+            created_at: now(),
+        })
+    })
+    .await?
 }
 
 async fn run_media_job(
@@ -2188,69 +2257,131 @@ async fn run_media_job(
         prepared,
         timeout,
     } = admitted;
-    let _permit = permit;
-    let _activity = activity;
     let work = Box::pin(tokio::time::timeout(
         timeout,
         execute_prepared_media(&state, &session, &job, delivery.as_ref(), prepared),
     ))
     .await;
     release_active(&state, &session.account, &job.job_id, owner).await;
+    let slot = (permit, activity);
     match work {
-        Ok(Ok(completed)) if !job.cancellation.is_cancelled() => {
-            let mut dropbox_uploaded = false;
-            if let (Some(del), Some(media_b64), Some(mime)) = (
-                delivery.as_ref(),
-                completed.media_b64.as_ref(),
-                completed.mime_type,
-            ) && let Ok(raw_bytes) = crate::durable::decode_base64_media(media_b64)
-                && let Ok(sealed) =
-                    crate::durable::seal_durable_artifact(&crate::durable::SealInput {
-                        job_id: &job.job_id,
-                        kind: job.kind,
-                        result: &completed.result,
-                        media_mime_type: mime,
-                        raw_media_bytes: &raw_bytes,
-                        delivery_key: &del.delivery_key,
-                        authorization_key: &state.authorization_key,
-                        created_at: now(),
-                    })
-            {
-                dropbox_uploaded = crate::durable::upload_and_complete(
-                    &state,
-                    &job.job_id,
-                    &del.job_token,
-                    &sealed,
-                )
-                .await
-                .unwrap_or(false);
+        Ok(Ok(CompletedMedia::Generated(media))) => {
+            finish_media(&state, &job, delivery.as_ref(), media, slot).await;
+        }
+        Ok(Ok(CompletedMedia::Declined)) if !job.cancellation.is_cancelled() => {
+            if let Some(del) = delivery.as_ref() {
+                let failure = json!({"code": "OVERFLOW_DECLINED", "stage": "capacity"});
+                crate::delivery::report_first(&state, &job.job_id, &del.job_token, &failure, None)
+                    .await;
             }
-            drop(delivery);
-            job.complete(
-                completed.chunk_kind,
-                completed.result,
-                completed.media_b64,
-                dropbox_uploaded,
-            );
+            job.decline();
             state.media_jobs.lock().await.prune();
         }
         failure => {
-            let error = match &failure {
-                Ok(Err(error)) => Some(error),
-                _ => None,
-            };
-            let result = request_failure(error, job.cancellation.is_cancelled());
-            job.cancellation.cancel();
-            if let Some(del) = delivery.as_ref() {
-                let _ =
-                    crate::durable::report_failure(&state, &job.job_id, &del.job_token, &result)
-                        .await;
-            }
-            drop(delivery);
-            job.fail(result);
-            state.media_jobs.lock().await.prune();
+            let error = failure.ok().and_then(Result::err);
+            fail_media(&state, &job, delivery.as_ref(), error.as_ref(), None).await;
         }
     }
+}
+
+async fn fail_media(
+    state: &Arc<State>,
+    job: &crate::durable::MediaJob,
+    delivery: Option<&crate::durable::DeliveryConfig>,
+    error: Option<&anyhow::Error>,
+    attempt: Option<&str>,
+) {
+    let result = request_failure(error, job.cancellation.is_cancelled());
+    job.cancellation.cancel();
+    if let Some(del) = delivery {
+        // With an attempt the generation has finished, and no reader has seen
+        // its result.
+        let undelivered = json!({"code": "DELIVERY_FAILED", "stage": "delivery"});
+        let failure = if attempt.is_some() && !job.is_stopped() {
+            &undelivered
+        } else {
+            &result
+        };
+        crate::delivery::report_first(state, &job.job_id, &del.job_token, failure, attempt).await;
+    }
+    job.fail(result);
+    state.media_jobs.lock().await.prune();
+}
+
+/// Hand a generated result to connected readers, then store its encrypted
+/// copy. A shutdown ends generations, but not the delivery of finished ones.
+async fn finish_media<S>(
+    state: &Arc<State>,
+    job: &Arc<crate::durable::MediaJob>,
+    delivery: Option<&crate::durable::DeliveryConfig>,
+    media: GeneratedMedia,
+    slot: S,
+) {
+    use crate::durable::BackupCopy;
+    let attempt = media.result[job.kind]["usage"]["requestId"]
+        .as_str()
+        .filter(|id| crate::durable::valid_job_id(id))
+        .map(str::to_owned);
+    // Sealing also verifies the result, so it comes before any delivery.
+    let sealed = match delivery {
+        Some(del) => tokio::select! {
+            biased;
+            () = job.released.cancelled() => Err(anyhow::anyhow!("media cancelled")),
+            sealed = seal_job(state, job, del, &media) => sealed.map(Some),
+        },
+        None => Ok(None),
+    };
+    let sealed = match sealed {
+        Ok(sealed) if !job.is_stopped() => sealed,
+        other => {
+            fail_media(
+                state,
+                job,
+                delivery,
+                other.err().as_ref(),
+                attempt.as_deref(),
+            )
+            .await;
+            return;
+        }
+    };
+    let copy = sealed.as_ref().map_or(BackupCopy::None, |sealed| {
+        BackupCopy::Pending(sealed.ciphertext_size)
+    });
+    job.complete(media.chunk_kind, media.result, media.media_b64, copy);
+    drop(slot);
+    state.media_jobs.lock().await.prune();
+    if let (Some(del), Some(sealed)) = (delivery, sealed) {
+        crate::delivery::deliver(state, job, del, sealed, attempt.as_deref()).await;
+    }
+}
+
+/// Whether a refused request leaves its durable job without an owner here. A
+/// repeated request must never end the job that already uses its identity.
+async fn refuse_durable_job(
+    state: &State,
+    session: &Session,
+    request_id: &str,
+    kind: &'static str,
+    error: &anyhow::Error,
+    failure: &Value,
+) -> bool {
+    if !crate::durable::valid_job_id(request_id) {
+        return false;
+    }
+    // Only a failed upload binding undoes an admission of this same request.
+    if !matches!(
+        error.downcast_ref::<RequestPhase>(),
+        Some(RequestPhase::UploadBinding)
+    ) && session.requests.lock().await.contains_key(request_id)
+    {
+        return false;
+    }
+    state
+        .media_jobs
+        .lock()
+        .await
+        .refuse(&session.account, request_id, kind, failure.clone())
 }
 
 async fn media_rpc_response(
@@ -2271,21 +2402,26 @@ async fn media_rpc_response(
     let nonce = reply.nonce_hex.clone();
     let request_id = payload.request_id.clone();
     let owner = rand::random::<[u8; 16]>();
+    let job_token = payload.operation.job_token();
     let admitted = match prepare_media(state, session, payload, owner).await {
         Ok(v) => v,
         Err(error) => {
+            let failure = request_failure(Some(&error), false);
+            if let Some(token) = job_token
+                && refuse_durable_job(state, session, &request_id, kind, &error, &failure).await
+            {
+                crate::delivery::report_first(state, &request_id, &token, &failure, None).await;
+            }
             let (sender, receiver) = mpsc::channel(2);
             let mut output = Output {
                 replay: None,
                 reply,
-                sender,
+                sender: Some(sender),
                 digest: Sha256::new(),
                 request_id,
                 sequence: 0,
             };
-            let _ = output
-                .terminal(false, request_failure(Some(&error), false))
-                .await;
+            let _ = output.terminal(false, failure).await;
             return encrypted_response(
                 &nonce,
                 Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(receiver)),
@@ -2295,7 +2431,7 @@ async fn media_rpc_response(
 
     let job = Arc::clone(&admitted.job);
     let stream_activity = session.activity.pin();
-    tokio::spawn(run_media_job(
+    state.deliveries.spawn(run_media_job(
         Arc::clone(state),
         Arc::clone(session),
         activity,
@@ -2310,7 +2446,7 @@ async fn media_rpc_response(
         let mut output = Output {
             replay: None,
             reply,
-            sender,
+            sender: Some(sender),
             digest: Sha256::new(),
             request_id,
             sequence: 0,
@@ -2714,6 +2850,23 @@ async fn forward(event: ProviderEvent, output: &mut Output, verified: &mut bool)
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn stop_drives_controller_cleanup_without_publishing_a_late_result() {
+        let (progress, receiver) = mpsc::channel(1);
+        progress.send(1).await.unwrap();
+        let mut settled = false;
+        let result = drain_cancelled_media(receiver, async {
+            // Pending updates must unblock before the provider can send control.
+            assert!(progress.send(2).await.is_err());
+            tokio::task::yield_now().await;
+            settled = true;
+            Ok("late output")
+        })
+        .await;
+        assert!(settled);
+        assert!(result.is_err());
+    }
+
     #[test]
     fn image_queue_requires_an_explicit_rpc_opt_in() {
         let mut payload = json!({"op": "image", "model": "fixture", "prompt": "A quiet lake"});
@@ -2727,6 +2880,18 @@ mod tests {
             }
         ));
         assert_eq!(legacy.timeout(), Duration::from_secs(600));
+        payload["disable_chutes_overflow"] = json!(true);
+        assert!(matches!(
+            serde_json::from_value::<Operation>(payload.clone()).unwrap(),
+            Operation::Image {
+                disable_chutes_overflow: true,
+                ..
+            }
+        ));
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("disable_chutes_overflow");
         payload["image_queue"] = json!(true);
         let queued: Operation = serde_json::from_value(payload.clone()).unwrap();
         assert!(matches!(
@@ -3040,13 +3205,65 @@ mod tests {
             Output {
                 replay: None,
                 reply,
-                sender,
+                sender: Some(sender),
                 digest: Sha256::new(),
                 request_id: "ab".repeat(16),
                 sequence: 0,
             },
             receiver,
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_subscriber_detaches_once_and_replays_in_order() {
+        let (mut out, receiver) = output();
+        let log = crate::recovery::Replay::new().unwrap();
+        out.replay = Some(log.clone());
+        let stream = CancelStream {
+            inner: tokio_stream::wrappers::ReceiverStream::new(receiver),
+            cancellation: CancellationToken::new(),
+            replay: Some(log.clone()),
+        };
+        for n in 0..17 {
+            out.send("text_delta", json!(n)).await.unwrap();
+        }
+        assert!(out.sender.is_none());
+        let subscriber = log.attach();
+        drop(stream);
+        assert!(!log.is_delivered());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(31), log.abandoned())
+                .await
+                .is_err()
+        );
+        out.terminal(true, json!({})).await.unwrap();
+        for n in 0..18 {
+            let frame = log.frame(n).await.unwrap().0.unwrap();
+            assert_eq!(frame["sequence"], n);
+            if n < 17 {
+                assert_eq!(frame["data"], n);
+            } else {
+                assert_eq!(frame["data"]["success"], true);
+            }
+        }
+        drop(subscriber);
+        tokio::time::timeout(Duration::from_secs(31), log.abandoned())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_unrecoverable_subscriber_fails() {
+        let (mut out, _rx) = output();
+        let pool = Arc::new(crate::recovery::ReplayPool::new(1, 1));
+        let log = crate::recovery::Replay::new_in(&pool).unwrap();
+        out.replay = Some(log.clone());
+        for n in 0..16 {
+            out.send("text_delta", json!(n)).await.unwrap();
+        }
+        assert!(out.send("text_delta", json!(16)).await.is_err());
+        assert!(!log.initial_detached());
+        assert!(log.frame(0).await.is_err());
     }
 
     #[tokio::test]
@@ -3498,6 +3715,7 @@ mod failure_tests {
         Arc::new(State {
             uploads: Mutex::new(crate::uploads::Uploads::default()),
             media_jobs: Mutex::new(crate::durable::MediaJobRegistry::default()),
+            deliveries: crate::delivery::Deliveries::default(),
             config,
             identity,
             authorization_key: auth_key,
@@ -3513,6 +3731,154 @@ mod failure_tests {
             proof_slots: Arc::new(Semaphore::new(2)),
             shutdown: CancellationToken::new(),
         })
+    }
+
+    #[tokio::test]
+    async fn overflow_only_images_decline_only_before_dispatch() {
+        let state = test_state(
+            Arc::new(Identity::generate()),
+            Arc::new(crate::recovery::ReplayPool::default()),
+        );
+        let session = tests::fixture_session(1, "account", now());
+        let request = |id: u8, opt_out: bool| {
+            serde_json::from_value::<RpcPayload>(json!({
+                "request_id": format!("{id:032x}"), "op": "image", "model": "fixture",
+                "prompt": "A quiet lake", "dimensions": {"width": 1024, "height": 1024},
+                "image_queue": true, "overflow_only": true, "disable_chutes_overflow": opt_out,
+            }))
+            .unwrap()
+        };
+        assert!(
+            prepare_media(&state, &session, request(1, true), [1; 16])
+                .await
+                .is_err()
+        );
+        assert!(state.active.lock().await.is_empty());
+        for (id, stopped) in [(2, false), (3, true)] {
+            let admitted = prepare_media(&state, &session, request(id, false), [id; 16])
+                .await
+                .unwrap();
+            let job = Arc::clone(&admitted.job);
+            if stopped {
+                job.cancellation.cancel();
+            }
+            run_media_job(
+                Arc::clone(&state),
+                Arc::clone(&session),
+                session.activity.pin(),
+                admitted,
+            )
+            .await;
+            assert!(job.is_finished());
+            assert_eq!(job.is_declined(), !stopped);
+            assert!(state.active.lock().await.is_empty());
+            // The identity stays bound to its first outcome.
+            assert!(
+                prepare_media(&state, &session, request(id, false), [id; 16])
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sealing_rejects_unverified_media_and_stopped_jobs() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let state = test_state(
+            Arc::new(Identity::generate()),
+            Arc::new(crate::recovery::ReplayPool::default()),
+        );
+        let delivery = crate::durable::DeliveryConfig {
+            job_token: Zeroizing::new(String::new()),
+            delivery_key: Zeroizing::new([7; 32]),
+        };
+        let mut registry = crate::durable::MediaJobRegistry::default();
+        let job = registry
+            .insert(
+                "account",
+                &"ab".repeat(16),
+                "image",
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let mut media = GeneratedMedia {
+            chunk_kind: "image_chunk",
+            result: json!({"upstream_response_verified":true,"image":{
+                "sha256":hex::encode(Sha256::digest(b"fixture")),
+                "usage":{"responseVerified":true,"settled":true}}}),
+            media_b64: Arc::new(Zeroizing::new(STANDARD.encode(b"fixture"))),
+            mime_type: "image/png",
+        };
+        seal_job(&state, &job, &delivery, &media).await.unwrap();
+        media.media_b64 = Arc::new(Zeroizing::new(STANDARD.encode(b"changed")));
+        assert!(seal_job(&state, &job, &delivery, &media).await.is_err());
+        media.media_b64 = Arc::new(Zeroizing::new(STANDARD.encode(b"fixture")));
+        job.stop();
+        assert!(seal_job(&state, &job, &delivery, &media).await.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "local scheduling and memory measurement with synthetic maximum-size media"]
+    async fn profile_media_sealing() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let state = test_state(
+            Arc::new(Identity::generate()),
+            Arc::new(crate::recovery::ReplayPool::default()),
+        );
+        let session = tests::fixture_session(1, "account", now());
+        state
+            .sessions
+            .lock()
+            .await
+            .insert(session.id.clone(), session.clone());
+        let delivery = crate::durable::DeliveryConfig {
+            job_token: Zeroizing::new(String::new()),
+            delivery_key: Zeroizing::new([7; 32]),
+        };
+        for (kind, mime_type, bytes) in [
+            ("image", "image/png", MAX_GENERATED_IMAGE_BYTES),
+            ("video", "video/mp4", MAX_GENERATED_VIDEO_BYTES),
+        ] {
+            let mut registry = crate::durable::MediaJobRegistry::default();
+            let job = registry
+                .insert("account", &"ab".repeat(16), kind, CancellationToken::new())
+                .unwrap();
+            let raw = Zeroizing::new(vec![7u8; bytes]);
+            let media = GeneratedMedia {
+                chunk_kind: "fixture",
+                result: json!({"upstream_response_verified":true,(kind):{"sha256":hex::encode(Sha256::digest(&raw)),"usage":{"responseVerified":true,"settled":true}}}),
+                media_b64: Arc::new(Zeroizing::new(STANDARD.encode(&raw))),
+                mime_type,
+            };
+            drop(raw);
+            let start = std::time::Instant::now();
+            let mut worst_tick = Duration::ZERO;
+            let mut worst_lock = Duration::ZERO;
+            let mut ticks = 0;
+            let mut seal = std::pin::pin!(seal_job(&state, &job, &delivery, &media));
+            loop {
+                let before = std::time::Instant::now();
+                tokio::select! {
+                    result = &mut seal => { assert!(result.unwrap().ciphertext_size > bytes); break; }
+                    () = tokio::time::sleep(Duration::from_millis(5)) => {
+                        let sessions = state.sessions.lock().await;
+                        let locked = std::time::Instant::now();
+                        validate_current_session(&sessions, &session, &Operation::Heartbeat).unwrap();
+                        let activity = session.activity.pin();
+                        drop(sessions);
+                        worst_lock = worst_lock.max(locked.elapsed());
+                        drop(activity);
+                        worst_tick = worst_tick.max(before.elapsed());
+                        ticks += 1;
+                    }
+                }
+            }
+            eprintln!(
+                "{kind} bytes={bytes} elapsed={:?} ticks={ticks} longest_tick={worst_tick:?} longest_lock={worst_lock:?}",
+                start.elapsed()
+            );
+            assert!(ticks > 0);
+        }
     }
 
     #[tokio::test]
@@ -3757,6 +4123,7 @@ mod failure_tests {
         let state = Arc::new(State {
             uploads: Mutex::new(crate::uploads::Uploads::default()),
             media_jobs: Mutex::new(crate::durable::MediaJobRegistry::default()),
+            deliveries: crate::delivery::Deliveries::default(),
             config: test_config(),
             identity,
             authorization_key: auth_key,
@@ -3999,5 +4366,7 @@ mod failure_tests {
     }
 }
 
+#[cfg(test)]
+mod media_delivery;
 #[cfg(test)]
 mod upload_interop;

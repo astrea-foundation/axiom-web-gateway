@@ -7,7 +7,7 @@
 
 use aes_gcm::{
     Aes256Gcm, Nonce,
-    aead::{Aead as _, KeyInit as _, Payload},
+    aead::{AeadInPlace as _, KeyInit as _},
 };
 use anyhow::{Context, Result, ensure};
 use base64::{
@@ -20,7 +20,10 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
@@ -47,6 +50,16 @@ pub struct DeliverySpec {
     pub delivery_key_b64: String,
 }
 
+impl DeliverySpec {
+    pub fn valid_job_token(&self) -> bool {
+        self.job_token.len() == 47
+            && self.job_token.starts_with("axj_")
+            && self.job_token[4..]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }
+}
+
 pub struct DeliveryConfig {
     pub job_token: Zeroizing<String>,
     pub delivery_key: Zeroizing<[u8; 32]>,
@@ -54,14 +67,7 @@ pub struct DeliveryConfig {
 
 impl DeliveryConfig {
     pub fn parse(spec: DeliverySpec) -> Result<Self> {
-        ensure!(
-            spec.job_token.len() == 47
-                && spec.job_token.starts_with("axj_")
-                && spec.job_token[4..]
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
-            "invalid durable job token"
-        );
+        ensure!(spec.valid_job_token(), "invalid durable job token");
         let decoded = Zeroizing::new(
             URL_SAFE_NO_PAD
                 .decode(&spec.delivery_key_b64)
@@ -90,12 +96,12 @@ pub struct SealInput<'a> {
 }
 
 pub struct SealedArtifact {
-    pub ciphertext: Vec<u8>,
+    pub ciphertext: axum::body::Bytes,
     pub ciphertext_size: usize,
     pub ciphertext_sha256: String,
 }
 
-fn valid_job_id(job_id: &str) -> bool {
+pub fn valid_job_id(job_id: &str) -> bool {
     job_id.len() == 32
         && job_id
             .bytes()
@@ -180,32 +186,34 @@ pub fn seal_durable_artifact_with_nonce(
     let sig_msg = signature_message(&meta_bytes, &media_digest);
     let signature = input.authorization_key.sign(&sig_msg);
 
-    let mut plaintext = Zeroizing::new(Vec::with_capacity(
-        4 + meta_bytes.len() + 64 + input.raw_media_bytes.len(),
+    // Keep the plaintext zeroizing until the entire payload is encrypted.
+    // The unencrypted header and trailing tag retain the v1 wire layout.
+    let mut buffer = Zeroizing::new(Vec::with_capacity(
+        MAGIC.len()
+            + 1
+            + nonce.len()
+            + 4
+            + meta_bytes.len()
+            + 64
+            + input.raw_media_bytes.len()
+            + 16,
     ));
-    plaintext.extend_from_slice(&u32::try_from(meta_bytes.len())?.to_be_bytes());
-    plaintext.extend_from_slice(&meta_bytes);
-    plaintext.extend_from_slice(&signature.to_bytes());
-    plaintext.extend_from_slice(input.raw_media_bytes);
-
+    buffer.extend_from_slice(MAGIC);
+    buffer.push(VERSION);
+    buffer.extend_from_slice(&nonce);
+    let header_len = buffer.len();
+    buffer.extend_from_slice(&u32::try_from(meta_bytes.len())?.to_be_bytes());
+    buffer.extend_from_slice(&meta_bytes);
+    buffer.extend_from_slice(&signature.to_bytes());
+    buffer.extend_from_slice(input.raw_media_bytes);
     let aad = artifact_aad(input.job_id, input.kind, &auth_key_hex);
     let cipher = Aes256Gcm::new_from_slice(input.delivery_key)
         .map_err(|_| anyhow::anyhow!("invalid delivery key"))?;
-    let encrypted = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: plaintext.as_slice(),
-                aad: &aad,
-            },
-        )
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut buffer[header_len..])
         .map_err(|_| anyhow::anyhow!("durable artifact encryption failed"))?;
-
-    let mut ciphertext = Vec::with_capacity(MAGIC.len() + 1 + nonce.len() + encrypted.len());
-    ciphertext.extend_from_slice(MAGIC);
-    ciphertext.push(VERSION);
-    ciphertext.extend_from_slice(&nonce);
-    ciphertext.extend_from_slice(&encrypted);
+    buffer.extend_from_slice(&tag);
+    let ciphertext = axum::body::Bytes::from(std::mem::take(&mut *buffer));
     ensure!(
         ciphertext.len() <= MAX_DURABLE_ARTIFACT_BYTES,
         "durable artifact ciphertext exceeds limit"
@@ -318,72 +326,68 @@ pub async fn report_status(
     Ok(resp["cancelled"].as_bool() == Some(true))
 }
 
-pub async fn upload_and_complete(
+/// Ask for permission to upload a sealed artifact. `None` means that the
+/// backend keeps no copies.
+pub async fn request_upload(
     state: &crate::service::State,
     job_id: &str,
     job_token: &str,
     sealed: &SealedArtifact,
-) -> Result<bool> {
+    attempt: Option<&str>,
+) -> Result<Option<url::Url>> {
     ensure!(valid_job_id(job_id), "invalid job id");
-    let grant_path = format!("/api/v1/web-gateway/jobs/{job_id}/upload-grant");
-    let complete_path = format!("/api/v1/web-gateway/jobs/{job_id}/complete");
-    let mut last_err = None;
-    for attempt in 0_u64..3 {
-        if state.shutdown.is_cancelled() {
-            anyhow::bail!("gateway shutting down");
-        }
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_secs(attempt)).await;
-        }
-        let attempt_res = async {
-            let grant = post_signed_json(
-                state,
-                &grant_path,
-                &json!({
-                    "job_token": job_token,
-                    "ciphertext_size": sealed.ciphertext_size,
-                    "ciphertext_sha256": sealed.ciphertext_sha256,
-                }),
-                Duration::from_secs(30),
-            )
-            .await?;
-            if grant["storage_enabled"].as_bool() == Some(false) {
-                return Ok(false);
-            }
-            let url_str = grant["url"]
-                .as_str()
-                .context("missing durable upload URL")?;
-            let url = validate_upload_url(url_str)?;
-            state
-                .http
-                .put(url)
-                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                .header(reqwest::header::CONTENT_LENGTH, sealed.ciphertext_size)
-                .timeout(Duration::from_secs(120))
-                .body(sealed.ciphertext.clone())
-                .send()
-                .await?
-                .error_for_status()?;
-            let _ = post_signed_json(
-                state,
-                &complete_path,
-                &json!({
-                    "job_token": job_token,
-                    "ciphertext_size": sealed.ciphertext_size,
-                    "ciphertext_sha256": sealed.ciphertext_sha256,
-                }),
-                Duration::from_secs(30),
-            )
-            .await?;
-            Ok::<_, anyhow::Error>(true)
-        }
-        .await;
-        match attempt_res {
-            Ok(uploaded) => return Ok(uploaded),
-            Err(err) => last_err = Some(err),
-        }
+    let mut body = json!({
+        "job_token": job_token,
+        "ciphertext_size": sealed.ciphertext_size,
+        "ciphertext_sha256": sealed.ciphertext_sha256,
+    });
+    if let Some(attempt) = attempt {
+        body["request_id"] = json!(attempt);
     }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("durable upload failed")))
+    let path = format!("/api/v1/web-gateway/jobs/{job_id}/upload-grant");
+    let grant = post_signed_json(state, &path, &body, Duration::from_secs(30)).await?;
+    if grant["storage_enabled"].as_bool() == Some(false) {
+        return Ok(None);
+    }
+    let url = grant["url"]
+        .as_str()
+        .context("missing durable upload URL")?;
+    validate_upload_url(url).map(Some)
+}
+
+pub async fn upload(
+    state: &crate::service::State,
+    url: url::Url,
+    sealed: &SealedArtifact,
+) -> Result<()> {
+    state
+        .http
+        .put(url)
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .header(reqwest::header::CONTENT_LENGTH, sealed.ciphertext_size)
+        .timeout(Duration::from_secs(120))
+        .body(sealed.ciphertext.clone())
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
+}
+
+pub async fn complete_upload(
+    state: &crate::service::State,
+    job_id: &str,
+    job_token: &str,
+    sealed: &SealedArtifact,
+) -> Result<()> {
+    ensure!(valid_job_id(job_id), "invalid job id");
+    let path = format!("/api/v1/web-gateway/jobs/{job_id}/complete");
+    let body = json!({
+        "job_token": job_token,
+        "ciphertext_size": sealed.ciphertext_size,
+        "ciphertext_sha256": sealed.ciphertext_sha256,
+    });
+    post_signed_json(state, &path, &body, Duration::from_secs(30)).await?;
+    Ok(())
 }
 
 pub async fn report_failure(
@@ -391,6 +395,7 @@ pub async fn report_failure(
     job_id: &str,
     job_token: &str,
     failure: &Value,
+    attempt: Option<&str>,
 ) -> Result<()> {
     ensure!(valid_job_id(job_id), "invalid job id");
     let path = format!("/api/v1/web-gateway/jobs/{job_id}/fail");
@@ -405,13 +410,29 @@ pub async fn report_failure(
     if let Some(retry_at) = failure["retry_at"].as_u64() {
         body["retry_at"] = json!(retry_at);
     }
+    if let Some(attempt) = attempt {
+        body["request_id"] = json!(attempt);
+    }
     let _ = post_signed_json(state, &path, &body, Duration::from_secs(5)).await?;
     Ok(())
 }
 
 // ---- Decoupled MediaJob & In-Memory Cache (Layer 1) ----
 
+/// The encrypted copy of a completed result.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BackupCopy {
+    /// No copy exists and none will be stored.
+    None,
+    /// A sealed copy of this many bytes is waiting to be stored.
+    Pending(usize),
+    Stored,
+}
+
 enum MediaJobState {
+    Declined {
+        finished_at: Instant,
+    },
     Running {
         progress_kind: &'static str,
         latest_progress: Option<Value>,
@@ -420,8 +441,10 @@ enum MediaJobState {
     Completed {
         chunk_kind: &'static str,
         result: Value,
-        media_b64: Option<Zeroizing<String>>,
-        dropbox_uploaded: bool,
+        media_b64: Option<Arc<Zeroizing<String>>>,
+        copy: BackupCopy,
+        /// Some of the media has been handed to a reader.
+        sent: bool,
         finished_at: Instant,
     },
     Failed {
@@ -433,12 +456,111 @@ enum MediaJobState {
 pub struct MediaJob {
     pub job_id: String,
     pub kind: &'static str,
+    /// Ends the generation. A process shutdown cancels it as well.
     pub cancellation: CancellationToken,
+    /// Ends the work on the encrypted copy. A process shutdown does not.
+    pub released: CancellationToken,
+    stopped: AtomicBool,
+    /// A reader took the whole result, including its terminal frame.
+    received: AtomicBool,
     state: StdMutex<MediaJobState>,
     version: watch::Sender<u64>,
 }
 
 impl MediaJob {
+    /// The owner no longer wants the result.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.cancellation.cancel();
+        self.released.cancel();
+    }
+
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Record how the work on the encrypted copy ended.
+    pub fn settle_copy(&self, stored: bool) {
+        if let Ok(mut guard) = self.state.lock()
+            && let MediaJobState::Completed {
+                copy,
+                media_b64,
+                finished_at,
+                ..
+            } = &mut *guard
+        {
+            *copy = if stored {
+                BackupCopy::Stored
+            } else {
+                BackupCopy::None
+            };
+            if media_b64.is_none() {
+                // Late readers still need the outcome.
+                *finished_at = Instant::now();
+            }
+        }
+    }
+
+    /// When the live copy of a completed result expires.
+    #[must_use]
+    pub fn live_until(&self) -> Option<Instant> {
+        match &*self.state.lock().ok()? {
+            MediaJobState::Completed {
+                media_b64: Some(_),
+                finished_at,
+                ..
+            } => Some(*finished_at + COMPLETED_RETENTION),
+            _ => None,
+        }
+    }
+
+    /// Take the result away from later readers. Returns whether any of the
+    /// media has already been handed to one.
+    pub fn withdraw(&self) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &mut *guard {
+            MediaJobState::Completed {
+                media_b64,
+                copy,
+                sent,
+                ..
+            } => {
+                *media_b64 = None;
+                *copy = BackupCopy::None;
+                *sent
+            }
+            _ => false,
+        }
+    }
+
+    /// End the live window early.
+    #[cfg(test)]
+    pub fn expire_live(&self) {
+        if let MediaJobState::Completed { media_b64, .. } = &mut *self.state.lock().unwrap() {
+            *media_b64 = None;
+        }
+    }
+
+    fn finished_at(&self) -> Option<(bool, Instant)> {
+        match &*self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            MediaJobState::Running { .. } => None,
+            MediaJobState::Completed {
+                copy, finished_at, ..
+            } => Some((matches!(copy, BackupCopy::Pending(_)), *finished_at)),
+            MediaJobState::Declined { finished_at } | MediaJobState::Failed { finished_at, .. } => {
+                Some((false, *finished_at))
+            }
+        }
+    }
+
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.version.subscribe()
@@ -459,19 +581,34 @@ impl MediaJob {
         }
     }
 
+    pub fn decline(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = MediaJobState::Declined {
+                finished_at: Instant::now(),
+            };
+            self.version.send_modify(|v| *v += 1);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_declined(&self) -> bool {
+        matches!(*self.state.lock().unwrap(), MediaJobState::Declined { .. })
+    }
+
     pub fn complete(
         &self,
         chunk_kind: &'static str,
         result: Value,
-        media_b64: Option<Zeroizing<String>>,
-        dropbox_uploaded: bool,
+        media_b64: Arc<Zeroizing<String>>,
+        copy: BackupCopy,
     ) {
         if let Ok(mut guard) = self.state.lock() {
             *guard = MediaJobState::Completed {
                 chunk_kind,
                 result,
-                media_b64,
-                dropbox_uploaded,
+                media_b64: Some(media_b64),
+                copy,
+                sent: false,
                 finished_at: Instant::now(),
             };
             let next = *self.version.borrow() + 1;
@@ -490,12 +627,14 @@ impl MediaJob {
         }
     }
 
-    #[must_use]
+    #[cfg(test)]
     pub fn is_finished(&self) -> bool {
         self.state.lock().is_ok_and(|g| {
             matches!(
                 *g,
-                MediaJobState::Completed { .. } | MediaJobState::Failed { .. }
+                MediaJobState::Declined { .. }
+                    | MediaJobState::Completed { .. }
+                    | MediaJobState::Failed { .. }
             )
         })
     }
@@ -522,23 +661,15 @@ impl MediaJobRegistry {
         );
         let count = self.jobs.keys().filter(|(acct, _)| acct == account).count();
         if count >= MAX_JOBS_PER_ACCOUNT {
-            // Evict oldest finished job for this account before rejecting.
+            // Evict oldest finished job for this account before rejecting. One
+            // that still waits for its encrypted copy goes last.
             let evict_key = self
                 .jobs
                 .iter()
-                .filter(|((acct, _), job)| acct == account && job.is_finished())
-                .min_by_key(|(_, job)| {
-                    match *job
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    {
-                        MediaJobState::Completed { finished_at, .. }
-                        | MediaJobState::Failed { finished_at, .. } => finished_at,
-                        MediaJobState::Running { .. } => Instant::now(),
-                    }
-                })
-                .map(|(k, _)| k.clone());
+                .filter(|((acct, _), _)| acct == account)
+                .filter_map(|(key, job)| job.finished_at().map(|order| (order, key)))
+                .min_by_key(|(order, _)| *order)
+                .map(|(_, key)| key.clone());
             if let Some(evict) = evict_key {
                 self.jobs.remove(&evict);
             } else {
@@ -555,6 +686,9 @@ impl MediaJobRegistry {
             job_id: job_id.to_owned(),
             kind,
             cancellation,
+            released: CancellationToken::new(),
+            stopped: AtomicBool::new(false),
+            received: AtomicBool::new(false),
             state: StdMutex::new(MediaJobState::Running {
                 progress_kind,
                 latest_progress: None,
@@ -573,6 +707,55 @@ impl MediaJobRegistry {
             .cloned()
     }
 
+    /// Bind an identity to a refusal, unless a job already uses it.
+    pub fn refuse(
+        &mut self,
+        account: &str,
+        job_id: &str,
+        kind: &'static str,
+        failure: Value,
+    ) -> bool {
+        self.prune();
+        if self.get(account, job_id).is_some() {
+            return false;
+        }
+        // A refusal never displaces a result that can still be read.
+        if self.jobs.keys().filter(|(acct, _)| acct == account).count() < MAX_JOBS_PER_ACCOUNT
+            && let Ok(job) = self.insert(account, job_id, kind, CancellationToken::new())
+        {
+            job.fail(failure);
+        }
+        true
+    }
+
+    /// Give up waiting copies whose results were already received, oldest
+    /// first, until `bytes` are on their way back. Returns whether any were.
+    pub fn displace_copies(&self, bytes: usize) -> bool {
+        let mut received: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| job.received.load(Ordering::Acquire) && !job.released.is_cancelled())
+            .filter_map(|job| match *job.state.lock().ok()? {
+                MediaJobState::Completed {
+                    copy: BackupCopy::Pending(size),
+                    finished_at,
+                    ..
+                } => Some((finished_at, size, job)),
+                _ => None,
+            })
+            .collect();
+        received.sort_by_key(|(finished_at, ..)| *finished_at);
+        let mut released = 0;
+        for (_, size, job) in received {
+            if released >= bytes {
+                break;
+            }
+            job.released.cancel();
+            released += size;
+        }
+        released > 0
+    }
+
     pub fn remove(&mut self, account: &str, job_id: &str) {
         self.jobs.remove(&(account.to_owned(), job_id.to_owned()));
     }
@@ -580,12 +763,25 @@ impl MediaJobRegistry {
     pub fn prune(&mut self) {
         let now = Instant::now();
         self.jobs.retain(|_, job| {
-            let Ok(guard) = job.state.lock() else {
+            let Ok(mut guard) = job.state.lock() else {
                 return false;
             };
-            match &*guard {
+            match &mut *guard {
                 MediaJobState::Running { .. } => true,
-                MediaJobState::Completed { finished_at, .. }
+                MediaJobState::Completed {
+                    copy: BackupCopy::Pending(_),
+                    media_b64,
+                    finished_at,
+                    ..
+                } => {
+                    // Only the encrypted copy outlives the live window.
+                    if now.saturating_duration_since(*finished_at) >= COMPLETED_RETENTION {
+                        *media_b64 = None;
+                    }
+                    true
+                }
+                MediaJobState::Declined { finished_at }
+                | MediaJobState::Completed { finished_at, .. }
                 | MediaJobState::Failed { finished_at, .. } => {
                     now.saturating_duration_since(*finished_at) < COMPLETED_RETENTION
                 }
@@ -593,24 +789,30 @@ impl MediaJobRegistry {
         });
         // Enforce bounded raw base64 media cache across completed jobs.
         let mut total_bytes: usize = 0;
-        let mut cached: Vec<(bool, Instant, Arc<MediaJob>, usize)> = Vec::new();
+        let mut cached: Vec<(u8, Instant, Arc<MediaJob>, usize)> = Vec::new();
         for job in self.jobs.values() {
             if let Ok(guard) = job.state.lock()
                 && let MediaJobState::Completed {
                     media_b64: Some(data),
-                    dropbox_uploaded,
+                    copy,
                     finished_at,
                     ..
                 } = &*guard
             {
                 let len = data.len();
+                let order = match copy {
+                    BackupCopy::Stored => 0,
+                    BackupCopy::Pending(_) => 1,
+                    BackupCopy::None => 2,
+                };
                 total_bytes = total_bytes.saturating_add(len);
-                cached.push((!*dropbox_uploaded, *finished_at, Arc::clone(job), len));
+                cached.push((order, *finished_at, Arc::clone(job), len));
             }
         }
         if total_bytes > MAX_CACHED_MEDIA_BYTES {
-            // Evict dropbox-backed completed payloads first, oldest first.
-            cached.sort_by_key(|(not_uploaded, finished_at, _, _)| (*not_uploaded, *finished_at));
+            // Evict payloads with a stored copy first, then those with a
+            // waiting one, oldest first.
+            cached.sort_by_key(|(order, finished_at, _, _)| (*order, *finished_at));
             for (_, _, job, len) in cached {
                 if total_bytes <= MAX_CACHED_MEDIA_BYTES {
                     break;
@@ -628,6 +830,7 @@ impl MediaJobRegistry {
 }
 
 enum JobSnapshot {
+    Declined,
     Running {
         progress_kind: &'static str,
         progress: Option<Value>,
@@ -636,18 +839,21 @@ enum JobSnapshot {
     Completed {
         chunk_kind: &'static str,
         result: Value,
-        media_b64: Option<Zeroizing<String>>,
-        dropbox_uploaded: bool,
+        media_b64: Option<Arc<Zeroizing<String>>>,
+        copy: BackupCopy,
     },
     Failed(Value),
 }
 
+/// A reader that receives media here counts as having been sent it, however
+/// much of it arrives.
 fn snapshot_job(job: &MediaJob, last_progress_seq: u64) -> Result<JobSnapshot> {
-    let guard = job
+    let mut guard = job
         .state
         .lock()
         .map_err(|_| anyhow::anyhow!("job state poisoned"))?;
-    Ok(match &*guard {
+    Ok(match &mut *guard {
+        MediaJobState::Declined { .. } => JobSnapshot::Declined,
         MediaJobState::Running {
             progress_kind,
             latest_progress,
@@ -663,24 +869,28 @@ fn snapshot_job(job: &MediaJob, last_progress_seq: u64) -> Result<JobSnapshot> {
             chunk_kind,
             result,
             media_b64,
-            dropbox_uploaded,
+            copy,
+            sent,
             ..
-        } => JobSnapshot::Completed {
-            chunk_kind,
-            result: result.clone(),
-            media_b64: media_b64.clone(),
-            dropbox_uploaded: *dropbox_uploaded,
-        },
+        } => {
+            *sent |= media_b64.is_some();
+            JobSnapshot::Completed {
+                chunk_kind,
+                result: result.clone(),
+                media_b64: media_b64.clone(),
+                copy: *copy,
+            }
+        }
         MediaJobState::Failed { failure, .. } => JobSnapshot::Failed(failure.clone()),
     })
 }
 
 async fn stream_completed_job(
-    job_id: &str,
+    job: &MediaJob,
     chunk_kind: &'static str,
     result: Value,
-    media_b64: Option<Zeroizing<String>>,
-    dropbox_uploaded: bool,
+    media_b64: Option<Arc<Zeroizing<String>>>,
+    copy: BackupCopy,
     output: &mut crate::service::Output,
     stream_disconnect: &CancellationToken,
 ) -> Result<()> {
@@ -700,15 +910,18 @@ async fn stream_completed_job(
             () = stream_disconnect.cancelled() => anyhow::bail!("subscriber disconnected"),
             res = output.terminal(true, result) => res?,
         }
+        job.received.store(true, Ordering::Release);
         return Ok(());
     }
-    if dropbox_uploaded {
+    // A waiting copy is reported the same way: the reader follows the durable
+    // job until the backend confirms it or ends the job.
+    if copy != BackupCopy::None {
         tokio::select! {
             biased;
             () = stream_disconnect.cancelled() => anyhow::bail!("subscriber disconnected"),
             res = output.terminal(
                 true,
-                json!({"durable_dropbox_ready": true, "job_id": job_id}),
+                json!({"durable_dropbox_ready": true, "job_id": job.job_id}),
             ) => res?,
         }
         return Ok(());
@@ -736,6 +949,14 @@ pub async fn stream_media_job(
     loop {
         watch_rx.borrow_and_update();
         match snapshot_job(job, last_progress_seq)? {
+            JobSnapshot::Declined => {
+                return tokio::select! {
+                    biased;
+                    () = stream_disconnect.cancelled() => anyhow::bail!("subscriber disconnected"),
+                    () = job.cancellation.cancelled() => anyhow::bail!("job cancelled"),
+                    res = output.terminal(true, json!({"overflow_admitted": false})) => res,
+                };
+            }
             JobSnapshot::Running {
                 progress_kind,
                 progress,
@@ -763,14 +984,14 @@ pub async fn stream_media_job(
                 chunk_kind,
                 result,
                 media_b64,
-                dropbox_uploaded,
+                copy,
             } => {
                 return stream_completed_job(
-                    &job.job_id,
+                    job,
                     chunk_kind,
                     result,
                     media_b64,
-                    dropbox_uploaded,
+                    copy,
                     output,
                     stream_disconnect,
                 )
@@ -785,9 +1006,10 @@ pub async fn stream_media_job(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Config, now, transport::Identity};
+    use aes_gcm::aead::{Aead as _, Payload};
     use axum::{
         Router,
         extract::{Path as AxumPath, State as AxumState},
@@ -795,7 +1017,6 @@ mod tests {
         routing::{post, put},
     };
     use ed25519_dalek::{Signature, VerifyingKey};
-    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::mpsc;
 
     fn open_durable_artifact(
@@ -847,14 +1068,14 @@ mod tests {
         Ok((meta, raw_media))
     }
 
-    fn sample_mp4() -> Vec<u8> {
+    pub(crate) fn sample_mp4() -> Vec<u8> {
         vec![
             0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00,
             0x02, 0x00, 0x69, 0x73, 0x6f, 0x6d,
         ]
     }
 
-    fn sample_video_result(job_id: &str, media_sha256: &str) -> Value {
+    pub(crate) fn sample_video_result(job_id: &str, media_sha256: &str) -> Value {
         json!({
             "upstream_response_verified": true,
             "video_data_length": 28,
@@ -959,7 +1180,7 @@ mod tests {
             .is_err()
         );
         // Bit-flip in ciphertext fails AEAD.
-        let mut flipped = sealed.ciphertext.clone();
+        let mut flipped = sealed.ciphertext.to_vec();
         let last = flipped.len() - 1;
         flipped[last] ^= 1;
         assert!(
@@ -1063,6 +1284,10 @@ mod tests {
         assert_eq!(meta["media_sha256"], sha);
         // Check stable vector values match what TypeScript test verifies.
         assert_eq!(
+            sealed.ciphertext_sha256,
+            "8ce2adc373edcc9f2a21ccdc6edc0d7e9b9fa29adb1841b6294e96fa915dacc1"
+        );
+        assert_eq!(
             auth_hex,
             "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
         );
@@ -1077,7 +1302,7 @@ mod tests {
         );
     }
 
-    fn test_output() -> (
+    pub(crate) fn test_output() -> (
         crate::service::Output,
         mpsc::Receiver<std::result::Result<axum::body::Bytes, std::io::Error>>,
         ehbp::ResponseKeyMaterial,
@@ -1122,7 +1347,7 @@ mod tests {
             crate::service::Output {
                 replay: None,
                 reply,
-                sender,
+                sender: Some(sender),
                 digest: Sha256::new(),
                 request_id: "ab".repeat(16),
                 sequence: 0,
@@ -1132,7 +1357,7 @@ mod tests {
         )
     }
 
-    fn decrypt_frames(
+    pub(crate) fn decrypt_frames(
         mut frames: Vec<Vec<u8>>,
         material: &ehbp::ResponseKeyMaterial,
     ) -> Vec<Value> {
@@ -1150,6 +1375,64 @@ mod tests {
                 serde_json::from_slice(&plain).unwrap()
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn only_explicit_decline_sends_success_without_chunks() {
+        let mut registry = MediaJobRegistry::default();
+        let job = registry
+            .insert(
+                "account",
+                &"ab".repeat(16),
+                "image",
+                CancellationToken::new(),
+            )
+            .unwrap();
+        job.decline();
+        registry.prune();
+        assert!(job.is_finished());
+        for first in [true, false] {
+            let (mut output, mut rx, material) = test_output();
+            stream_media_job(&job, &mut output, &CancellationToken::new(), first)
+                .await
+                .unwrap();
+            drop(output);
+            let mut frames = Vec::new();
+            while let Some(item) = rx.recv().await {
+                frames.push(item.unwrap().to_vec());
+            }
+            let decrypted = decrypt_frames(frames, &material);
+            assert_eq!(decrypted.len(), 1 + usize::from(first));
+            let terminal = decrypted.last().unwrap();
+            assert_eq!(terminal["kind"], "terminal");
+            assert_eq!(terminal["data"]["success"], true);
+            assert_eq!(
+                terminal["data"]["result"],
+                json!({"overflow_admitted":false})
+            );
+        }
+        job.cancellation.cancel();
+        let (mut output, mut rx, _) = test_output();
+        assert!(
+            stream_media_job(&job, &mut output, &CancellationToken::new(), false)
+                .await
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+        let (mut output, mut rx, material) = test_output();
+        stream_completed_job(
+            &job,
+            "image_chunk",
+            json!({}),
+            None,
+            BackupCopy::None,
+            &mut output,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let frames = decrypt_frames(vec![rx.recv().await.unwrap().unwrap().to_vec()], &material);
+        assert_eq!(frames[0]["data"]["success"], false);
     }
 
     #[tokio::test]
@@ -1188,8 +1471,8 @@ mod tests {
         job.complete(
             "video_chunk",
             json!({"upstream_response_verified":true}),
-            Some(b64),
-            true,
+            Arc::new(b64),
+            BackupCopy::Stored,
         );
 
         // Fresh session resumes and receives chunks + signed terminal from seq 0.
@@ -1208,7 +1491,7 @@ mod tests {
         assert_eq!(resumed[1]["kind"], "terminal");
         assert_eq!(resumed[1]["data"]["success"], true);
 
-        // Once cache is evicted when dropbox_uploaded == true, resume returns durable_dropbox_ready.
+        // Once cache is evicted while a copy is stored, resume returns durable_dropbox_ready.
         if let MediaJobState::Completed { media_b64, .. } = &mut *job.state.lock().unwrap() {
             *media_b64 = None;
         }
@@ -1223,7 +1506,10 @@ mod tests {
         assert_eq!(ready[0]["data"]["result"]["job_id"], job_id);
     }
 
-    fn fixture_backend_state(base_url: String, signing: SigningKey) -> crate::service::State {
+    pub(crate) fn fixture_backend_state(
+        base_url: String,
+        signing: SigningKey,
+    ) -> crate::service::State {
         let policy_key = SigningKey::from_bytes(&[1; 32]);
         let payload = URL_SAFE_NO_PAD.encode(
             serde_json::to_vec(&json!({
@@ -1274,6 +1560,7 @@ mod tests {
         crate::service::State {
             uploads: tokio::sync::Mutex::new(crate::uploads::Uploads::default()),
             media_jobs: tokio::sync::Mutex::new(MediaJobRegistry::default()),
+            deliveries: crate::delivery::Deliveries::default(),
             config,
             identity: Arc::new(Identity::generate()),
             authorization_key: signing,
@@ -1406,11 +1693,14 @@ mod tests {
             created_at: now(),
         })
         .unwrap();
-        assert!(
-            upload_and_complete(&state, &job_id, token, &sealed)
-                .await
-                .unwrap()
-        );
+        let url = request_upload(&state, &job_id, token, &sealed, Some(&"cd".repeat(16)))
+            .await
+            .unwrap()
+            .unwrap();
+        upload(&state, url, &sealed).await.unwrap();
+        complete_upload(&state, &job_id, token, &sealed)
+            .await
+            .unwrap();
         assert_eq!(
             uploaded_ref.lock().unwrap().as_ref().unwrap(),
             &sealed.ciphertext

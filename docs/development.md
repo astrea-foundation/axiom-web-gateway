@@ -7,6 +7,11 @@ No Desktop checkout is required. The official Tinfoil verifier is pinned to
 `31c57af7d7b4fedf1724cb3552924dc6ecebf109`; both upstream replacements in
 `go.mod` are required for its portable dependency graph.
 
+The container publication workflow pins its GitHub Actions to commit IDs and
+discards checkout credentials before running the build. Security updates to TLS,
+certificate roots, resolver or verifier dependencies require a new measured
+gateway build. Rebuild the native verifier from the same reviewed source.
+
 ```sh
 pnpm install --frozen-lockfile
 cargo fmt --all -- --check
@@ -49,7 +54,9 @@ Runtime bases are digest-pinned. Package installation is not claimed to be
 byte-for-byte reproducible; the measured immutable image covers installed bytes.
 
 The shared client pin also supplies its owned SNP/NVIDIA verifier source bundle.
-Keep all three shared crate revisions synchronized. The current stack uses
+Keep all three shared crate revisions synchronized. The shared client rejects
+blank image and video prompts and prompts larger than 8,192 UTF-8 bytes before
+reserving a job. The current stack uses
 AstreaAI for image generation and selects its image adapter from the selected
 chat model's curated `uncensored` tag. Updating the source pin takes effect in
 the running gateway only after a separately qualified measured release.
@@ -136,6 +143,16 @@ gateway completion. Account authorization and backend billing admission remain
 independent. The gateway's shared inference/openai-compat/secure-client revisions
 must advance together to the tested remotely published Desktop commit.
 
+The shared pin enables `near-snp-nvidia-gateway-v1` exclusively for
+`deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated`. The enclave verifies
+the Intel gateway and each AMD SEV-SNP worker independently, including
+dstack launch, measured service identity, NVIDIA evidence and the signed
+response transcript. The API relays untrusted AMD certificates and CRL data.
+The enclave performs offline AMD appraisal using installed roots. Intel
+`OutOfDate` consent stays disabled. The 1017 offering retains its TDX
+contracts. Use a new measured image to qualify both models through browser
+chat before rollout. See [NEAR worker contracts](https://github.com/astrea-foundation/axiom-desktop/blob/dev/docs/protocols/near-v3.md#near-1214-worker-group).
+
 The current pin also prepares lossy WebP vision copies with a useful quality
 floor, bounds account-local variant caches, and budgets NEAR's encrypted provider
 request at 10 MiB. When the relay lease advertises `relay_request_wire_versions:
@@ -167,12 +184,49 @@ Never send customer media for qualification. Update the shared planner in
 its owning repository and repin the shared crates together. Rebuild the
 measured gateway before relying on a changed budget.
 
+### Durable media sealing
+
+Decoding and sealing a finished artifact runs as blocking work, one artifact at
+a time per process, so large media does not stall other requests. The payload
+is encrypted in place without changing the v1 artifact format. If the artifact
+fails its digest or metadata checks, the job fails instead of completing with
+unverified media.
+
+After sealing, connected readers receive the result and the execution permit
+is returned. `delivery.rs` then stores the sealed copy. It repeats failed calls
+with pauses of up to one minute for 30 minutes and uploads the same sealed bytes
+each time. It never repeats the generation. Waiting copies of the whole process
+share 256 MiB. When that is used up, a copy whose result a reader has already
+received gives way first. Without one, the new result stays available to live
+readers for five minutes and has no copy.
+
+If no copy can be stored, the gateway withdraws the result and reports the
+[delivery failure](protocol.md#durable-media-preparation) for up to ten minutes.
+An explicit stop during sealing or upload discards the result. A shutdown ends
+running generations. Finished results have six seconds to be stored, and
+the process then has three more seconds to report the others.
+
+To measure scheduling with synthetic payloads at both decoded size limits, run
+
+```sh
+cargo test --offline --locked -p axiom-web-gateway profile_media_sealing -- --ignored --nocapture
+```
+
+The fixture validates and pins a session every 5 ms on a single runtime thread
+while sealing runs. For peak memory, run the test binary directly under
+`/usr/bin/time -l` on macOS. It does not measure provider generation, network
+upload or production throughput.
+
 ### Media progress
 
 The shared client also accepts authenticated AstreaAI image-progress frames. The
 ordinary image API drains updates when its caller has no progress consumer, so
 workers that report progress remain compatible with gateway image requests.
 Progress never replaces request binding or authenticated stream completion.
+
+Explicit stops from live sessions and durable status reports drive the same
+bounded provider cleanup so the client can send controller cancellation.
+A subscriber disconnect alone does not cancel a durable job.
 
 The 2048² development image profile accepts 20 MiB image uploads/outputs and a
 128 MiB per-account upload pool so five full-size RGBA references fit. Ordinary
@@ -242,3 +296,11 @@ requested dimensions before converting the JPEG to PNG in the gateway.
 Customer completion requires account settlement. Retrying the same
 settlement can recover a lost acknowledgement. An uncertain provider
 dispatch ends the attempt.
+
+Keep the pilot restricted to existing eligible accounts. The web option
+`disableChutesOverflow` prevents the attempt before provider discovery, and a
+gateway that cannot honor it rejects the operation. Display the authenticated
+provider from the completed image's `usage.providerId`. For Chutes, identify
+hardware and recipient key verification separately from provider-managed serving
+builds and loaded weights. Independent approval of those builds and weights
+would require additional evidence before expansion.
