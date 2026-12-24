@@ -27,6 +27,25 @@ async function fixture(transport: (operation: Record<string, unknown>) => Promis
   }) as GatewayClient;
 }
 
+test('temporary requests require support and never resume interrupted streams', async () => {
+  const operations: Record<string, unknown>[] = [];
+  const client = await fixture(async operation => { operations.push(operation); return response(prefix); });
+  await assert.rejects(client.rpc({ op: 'infer', temporary: true, request: {} }), /does not support temporary/);
+  assert.equal(operations.length, 0);
+  Object.assign(client, { temporaryChat: true, durableJobs: true });
+  await assert.rejects(client.rpc({ op: 'image', temporary: true, model: 'test', prompt: 'test',
+    delivery: {job_token: 'test', delivery_key_b64: 'test'} }), /require live media/);
+  const requests = [
+    { op: 'infer', temporary: true, request: {} },
+    { op: 'image', temporary: true, model: 'test', prompt: 'test' },
+    { op: 'video', temporary: true, model: 'test', prompt: 'test', references: [] },
+  ] satisfies Array<Parameters<GatewayClient['rpc']>[0]>;
+  for (const request of requests) {
+    await assert.rejects(client.rpc(request, () => {}, { requestId: id }), GatewayStreamInterruptedError);
+  }
+  assert.deepEqual(operations.map(op => [op.op, op.temporary]), [['infer', true], ['image', true], ['video', true]]);
+});
+
 test('a cut stream resumes the same request and never redispatches inference or duplicate deltas', async () => {
   const operations: Record<string, unknown>[] = [], text: string[] = [];
   const client = await fixture(async operation => { operations.push(operation); return response(operations.length === 1 ? prefix : complete()); });

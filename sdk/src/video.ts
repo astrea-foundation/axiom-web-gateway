@@ -23,6 +23,7 @@ export interface VideoOptions {
   videoQueue?: boolean;
   requestId?: string;
   delivery?: DurableDelivery;
+  temporary?: boolean;
   onRecovery?: (attempt: number) => void;
 }
 
@@ -167,6 +168,7 @@ export async function requestVideo(
   let release: (() => void) | undefined;
   let started = false;
   try {
+    if (options.temporary && (!videoSession.temporaryChat || wireDelivery)) throw new Error('Temporary chats require live media on a compatible connection.');
     if (wireDelivery && videoSession.durableJobs === false) {
       throw new Error('Gateway does not support durable job delivery');
     }
@@ -185,6 +187,7 @@ export async function requestVideo(
     started = true;
     const value = await videoSession.rpc({
       op: 'video',
+      ...(options.temporary && { temporary: true }),
       model: options.model,
       prompt: options.prompt,
       references: bindings,

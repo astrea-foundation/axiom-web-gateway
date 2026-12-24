@@ -125,6 +125,7 @@ export class GatewayClient {
   readonly videoDurationsSeconds: readonly number[];
   readonly videoPriceMicrousdPerSecond?: number;
   readonly durableJobs: boolean;
+  readonly temporaryChat: boolean;
   private readonly proofRefresh: ProofRefresh;
   private readonly lifecycle: SessionLifecycle;
   private constructor(
@@ -142,6 +143,7 @@ export class GatewayClient {
     durableJobs = false,
     private readonly uploadFeatures: UploadFeatures = { binary: false, reuse: false, previews: false },
     mediaV3: {
+      temporaryChat?: boolean;
       imageQualityModes?: boolean;
       imageUltraEnabled?: boolean;
       imageMicrousdPerMegapixelStep?: number;
@@ -163,6 +165,7 @@ export class GatewayClient {
       this.videoPriceMicrousdPerSecond = mediaV3.videoPriceMicrousdPerSecond;
     }
     this.durableJobs = durableJobs;
+    this.temporaryChat = mediaV3.temporaryChat === true;
     if (videoDurationSeconds !== undefined) this.videoDurationSeconds = videoDurationSeconds;
     this.proofRefresh = new ProofRefresh(proof, (minimum, signal) => attest(options, signal, minimum));
     this.lifecycle = new SessionLifecycle(lifecycleSupported, () => this.expires > now() && this.proof.policy_expires_at > now(),
@@ -272,6 +275,7 @@ export class GatewayClient {
           binary: value.data.binary_upload === 1, reuse: value.data.image_reuse === 1,
           previews: value.data.historical_previews === 1, activeTurns: value.data.active_image_turns === 1,
         }, {
+          temporaryChat: value.data.temporary_chat === 1,
           imageQualityModes: value.data.image_quality_modes === 1 || value.data.image_quality_modes === true,
           imageUltraEnabled: value.data.image_ultra_enabled === 1 || value.data.image_ultra_enabled === true,
           ...(imageMpRate !== undefined ? { imageMicrousdPerMegapixelStep: imageMpRate } : {}),
@@ -329,15 +333,18 @@ export class GatewayClient {
       throw error;
     } finally { release(); }
   }
-  async rpc(operation: { op: 'models' } | { op: 'infer'; request: Record<string, unknown>; uploads?: UploadBinding[]; active_turn_start?: number } | { op: 'cancel'; target_request_id: string }
-    | { op: 'image_capabilities' } | { op: 'image'; model: string; prompt: string; references?: Array<{id:string;upload_id:string}>; disable_chutes_overflow?: boolean; dimensions?:{width:number;height:number}; aspect_ratio?:string; quality?: 'fast' | 'quality' | 'ultra'; delivery?: { job_token: string; delivery_key_b64: string } }
-    | { op: 'video_capabilities' } | { op: 'video'; model: string; prompt: string; references: Array<{id:string;upload_id:string}>; opening_reference_index?: number; aspect_ratio?: VideoAspectRatio; duration_seconds?: number; video_queue?: boolean; delivery?: { job_token: string; delivery_key_b64: string } }
+  async rpc(operation: { op: 'models' } | { op: 'infer'; temporary?: boolean; request: Record<string, unknown>; uploads?: UploadBinding[]; active_turn_start?: number } | { op: 'cancel'; target_request_id: string }
+    | { op: 'image_capabilities' } | { op: 'image'; temporary?: boolean; model: string; prompt: string; references?: Array<{id:string;upload_id:string}>; disable_chutes_overflow?: boolean; dimensions?:{width:number;height:number}; aspect_ratio?:string; quality?: 'fast' | 'quality' | 'ultra'; delivery?: { job_token: string; delivery_key_b64: string } }
+    | { op: 'video_capabilities' } | { op: 'video'; temporary?: boolean; model: string; prompt: string; references: Array<{id:string;upload_id:string}>; opening_reference_index?: number; aspect_ratio?: VideoAspectRatio; duration_seconds?: number; video_queue?: boolean; delivery?: { job_token: string; delivery_key_b64: string } }
     | BinaryChunk
     | { op: 'upload_begin'; reuse_image?: boolean; image_handle?: string; upload: { target_request_id: string; model: string; kind: 'image' | 'file'; name: string; mime_type: string; length: number; sha256: string } }
     | { op: 'upload_chunk'; upload_id: string; offset: number; data: string; final_chunk: boolean } | { op: 'upload_abort'; target_request_id: string },
     onProvisional: (frame: Frame) => void = () => {}, options: { signal?: AbortSignal; requestId?: string; onRecovery?: (attempt: number) => void; onResumeReset?: () => void } = {}): Promise<unknown> {
     const leave = this.lifecycle.enter();
     try {
+      const temporary = 'temporary' in operation && operation.temporary === true;
+      if (temporary && !this.temporaryChat) throw new Error('This connection does not support temporary chats.');
+      if (temporary && 'delivery' in operation && operation.delivery) throw new Error('Temporary chats require live media.');
       const requestId = options.requestId ?? random(16);
       const imageQueue = operation.op === 'image' && this.canWaitForImage();
       // Queue admission belongs to the first operation. Recovery shares its deadline only.
@@ -392,7 +399,7 @@ export class GatewayClient {
           if (error instanceof GatewayStreamInterruptedError && error.reachedServer) {
             streamReachedServer = true;
           }
-          const canResume = isMedia ? this.durableJobs : (operation.op === 'infer' && this.resumable);
+          const canResume = !temporary && (isMedia ? this.durableJobs : operation.op === 'infer' && this.resumable);
           if (
             !canResume ||
             attempt >= maxRecoveryAttempts ||

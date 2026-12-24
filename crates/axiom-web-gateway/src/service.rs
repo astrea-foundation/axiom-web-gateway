@@ -123,6 +123,17 @@ impl Envelope {
     }
     fn rpc_payload(&mut self) -> Result<RpcPayload> {
         let mut rpc: RpcPayload = serde_json::from_str(&self.payload)?;
+        if rpc.temporary {
+            ensure!(
+                matches!(
+                    rpc.operation,
+                    Operation::Infer { .. }
+                        | Operation::Image { delivery: None, .. }
+                        | Operation::Video { delivery: None, .. }
+                ),
+                "temporary requests must use live inference or media"
+            );
+        }
         // The signed metadata contains the chunk digest. Only this operation
         // may have a binary tail, and the digest covers the complete tail.
         if let Operation::UploadBinary {
@@ -170,6 +181,8 @@ struct SessionPayload {
 #[derive(Deserialize)]
 struct RpcPayload {
     request_id: String,
+    #[serde(default)]
+    temporary: bool,
     #[serde(flatten)]
     operation: Operation,
 }
@@ -250,6 +263,12 @@ enum Operation {
     Cancel {
         target_request_id: String,
     },
+}
+
+impl RpcPayload {
+    fn allows_reply_replay(&self) -> bool {
+        !self.temporary && matches!(self.operation, Operation::Infer { .. })
+    }
 }
 
 impl Operation {
@@ -667,6 +686,7 @@ fn session_ready_payload(
         "historical_previews": 1,
         "active_image_turns": 1,
         "stream_recovery": 1,
+        "temporary_chat": 1,
         "session_lifecycle": {
             "version": 1,
             "heartbeat_interval_seconds": HEARTBEAT_SECONDS,
@@ -917,7 +937,7 @@ async fn standard_rpc_response(
     reply: Reply,
     activity: crate::sessions::Use,
 ) -> Response {
-    let buffer = if matches!(payload.operation, Operation::Infer { .. }) {
+    let buffer = if payload.allows_reply_replay() {
         acquire_replay(state, session, sessions_snapshot, &payload.request_id).await
     } else {
         None
@@ -1541,12 +1561,14 @@ struct AdmittedMedia {
     timeout: Duration,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reserve_media_execution(
     state: &State,
     session: &Session,
     request_id: &str,
     owner: [u8; 16],
     kind: &'static str,
+    temporary: bool,
     cancellation: &CancellationToken,
     timeout: Duration,
 ) -> Result<(OwnedSemaphorePermit, Arc<crate::durable::MediaJob>)> {
@@ -1587,12 +1609,27 @@ async fn reserve_media_execution(
         requests.len() < 4096 && !requests.contains_key(request_id),
         "request already admitted"
     );
-    let job = state.media_jobs.lock().await.insert(
-        &session.account,
-        request_id,
-        kind,
-        cancellation.clone(),
-    )?;
+    let job = if temporary {
+        // Normal admission, accounting and cancellation still apply. Only the
+        // producer and its original reader can hold the live media.
+        ensure!(
+            state
+                .media_jobs
+                .lock()
+                .await
+                .get(&session.account, request_id)
+                .is_none(),
+            "duplicate media job identity"
+        );
+        crate::durable::MediaJob::live(request_id, kind, cancellation.clone())
+    } else {
+        state.media_jobs.lock().await.insert(
+            &session.account,
+            request_id,
+            kind,
+            cancellation.clone(),
+        )?
+    };
     let expiry = session.expires_at.max(now() + timeout.as_secs());
     requests.insert(request_id.to_owned(), expiry);
     active.insert(
@@ -1669,6 +1706,7 @@ async fn prepare_media(
                 owner,
                 &job_cancellation,
                 timeout,
+                payload.temporary,
                 model,
                 prompt,
                 references,
@@ -1699,6 +1737,7 @@ async fn prepare_media(
                 owner,
                 &job_cancellation,
                 timeout,
+                payload.temporary,
                 model,
                 prompt,
                 references,
@@ -1724,6 +1763,7 @@ async fn prepare_video_media(
     owner: [u8; 16],
     job_cancellation: &CancellationToken,
     timeout: Duration,
+    temporary: bool,
     model: String,
     prompt: String,
     references: Vec<crate::uploads::ImageReference>,
@@ -1756,6 +1796,7 @@ async fn prepare_video_media(
         request_id,
         owner,
         "video",
+        temporary,
         job_cancellation,
         timeout,
     )
@@ -1788,6 +1829,7 @@ async fn prepare_image_media(
     owner: [u8; 16],
     job_cancellation: &CancellationToken,
     timeout: Duration,
+    temporary: bool,
     model: String,
     prompt: String,
     references: Vec<crate::uploads::ImageReference>,
@@ -1825,6 +1867,7 @@ async fn prepare_image_media(
         request_id,
         owner,
         "image",
+        temporary,
         job_cancellation,
         timeout,
     )
@@ -2402,6 +2445,7 @@ async fn media_rpc_response(
     let nonce = reply.nonce_hex.clone();
     let request_id = payload.request_id.clone();
     let owner = rand::random::<[u8; 16]>();
+    let temporary = payload.temporary;
     let job_token = payload.operation.job_token();
     let admitted = match prepare_media(state, session, payload, owner).await {
         Ok(v) => v,
@@ -2439,7 +2483,11 @@ async fn media_rpc_response(
     ));
 
     let (sender, receiver) = mpsc::channel(16);
-    let stream_disconnect = state.shutdown.child_token();
+    let stream_disconnect = if temporary {
+        job.cancellation.clone()
+    } else {
+        state.shutdown.child_token()
+    };
     let stream_cancel = stream_disconnect.clone();
     tokio::spawn(async move {
         let _activity = stream_activity;
@@ -3212,6 +3260,33 @@ mod tests {
             },
             receiver,
         )
+    }
+
+    #[test]
+    fn temporary_operations_exclude_reply_replay_and_durable_media() {
+        let parse = |mut value: Value| {
+            value["request_id"] = json!("55".repeat(16));
+            Envelope {
+                protocol: PROTOCOL.into(),
+                session_id: None,
+                proof: String::new(),
+                payload: value.to_string(),
+                binary: None,
+            }
+            .rpc_payload()
+        };
+        let mut infer = json!({"op":"infer","request":{"model":"test","messages":[{"role":"user","content":"Hello"}],"stream":true}});
+        assert!(parse(infer.clone()).unwrap().allows_reply_replay());
+        infer["temporary"] = json!(true);
+        assert!(!parse(infer).unwrap().allows_reply_replay());
+        let mut image = json!({"op":"image","temporary":true,"model":"test","prompt":"test"});
+        assert!(parse(image.clone()).is_ok());
+        image["delivery"] = json!({"job_token":"test","delivery_key_b64":"test"});
+        assert!(parse(image).is_err());
+        assert!(
+            parse(json!({"op":"resume","temporary":true,"target_request_id":"aa".repeat(16)}))
+                .is_err()
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -4051,6 +4126,7 @@ mod failure_tests {
                 &request,
                 [id; 16],
                 kind,
+                false,
                 &cancel,
                 Duration::from_secs(2040),
             )
@@ -4212,11 +4288,23 @@ mod failure_tests {
                     &format!("i{idx:031x}"),
                     [2; 16],
                     "image",
+                    idx == 0,
                     &CancellationToken::new(),
                     Duration::from_secs(60),
                 )
                 .await
                 .unwrap(),
+            );
+        }
+        {
+            let jobs = state.media_jobs.lock().await;
+            assert!(
+                jobs.get(&session.account, &format!("i{:031x}", 0))
+                    .is_none()
+            );
+            assert!(
+                jobs.get(&session.account, &format!("i{:031x}", 1))
+                    .is_some()
             );
         }
         for idx in 0..7 {
@@ -4227,6 +4315,7 @@ mod failure_tests {
                     &format!("v{idx:031x}"),
                     [3; 16],
                     "video",
+                    false,
                     &CancellationToken::new(),
                     Duration::from_secs(60),
                 )
@@ -4260,6 +4349,7 @@ mod failure_tests {
             &"e".repeat(32),
             [5; 16],
             "video",
+            false,
             &CancellationToken::new(),
             Duration::from_secs(60),
         )

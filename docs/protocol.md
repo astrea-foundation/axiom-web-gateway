@@ -349,6 +349,19 @@ the terminal. A client may use this narrow condition for bounded local
 compaction followed by a fresh encrypted request. Tools and ambiguous requests
 must never be replayed as context recovery.
 
+## Temporary chats
+
+An authenticated session advertises `temporary_chat: 1`. For these chats the
+browser sends `temporary: true` in the signed payload of every `infer`, `image`
+and `video` RPC, including titles and compaction. The client refuses temporary
+requests on older sessions. Uploads use single-request bindings without image
+reuse. Temporary inference has no reply replay buffer. Temporary media has
+only its producer and connected reader, with no registry entry or encrypted
+delivery. Disconnecting cancels the work. The SDK does not resume interrupted
+temporary streams. The gateway rejects a delivery spec with the temporary flag.
+Account admission, request identity checks, verification and metering apply
+as usual.
+
 ## Reattaching an interrupted reply
 
 A session advertises optional `stream_recovery: 1`. For inference only, the SDK

@@ -20,6 +20,7 @@ export interface ImageOptions {
   quality?: ImageQuality;
   requestId?: string;
   delivery?: DurableDelivery;
+  temporary?: boolean;
   onRecovery?: (attempt: number) => void;
 }
 const hex = (value: Uint8Array) => Array.from(value,b=>b.toString(16).padStart(2,'0')).join('');
@@ -102,6 +103,7 @@ export async function requestImage(client: GatewayClient, options: ImageOptions,
   let release: (() => void) | undefined;
   let started = false;
   try {
+    if (options.temporary && (!imageSession.temporaryChat || wireDelivery)) throw new Error('Temporary chats require live media on a compatible connection.');
     if (wireDelivery && imageSession.durableJobs === false) {
       throw new Error('Gateway does not support durable job delivery');
     }
@@ -114,6 +116,7 @@ export async function requestImage(client: GatewayClient, options: ImageOptions,
     const chunks: string[] = []; let length = 0; let previous: ImageProgress | undefined;
     started = true;
     const value = await imageSession.rpc({ op:'image', model:options.model, prompt:options.prompt, references:bindings,
+      ...(options.temporary && { temporary: true }),
       ...(options.disableChutesOverflow ? { disable_chutes_overflow: true } : {}),
       ...(options.dimensions ? { dimensions:options.dimensions } : {}), ...(options.aspectRatio ? { aspect_ratio:options.aspectRatio } : {}),
       ...(options.quality ? { quality: options.quality } : {}),
