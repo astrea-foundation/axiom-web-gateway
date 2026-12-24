@@ -1552,6 +1552,12 @@ enum PreparedMedia {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MediaRetention {
+    LiveOnly,
+    Recoverable,
+}
+
 struct AdmittedMedia {
     permit: OwnedSemaphorePermit,
     owner: [u8; 16],
@@ -1568,7 +1574,7 @@ async fn reserve_media_execution(
     request_id: &str,
     owner: [u8; 16],
     kind: &'static str,
-    temporary: bool,
+    retention: MediaRetention,
     cancellation: &CancellationToken,
     timeout: Duration,
 ) -> Result<(OwnedSemaphorePermit, Arc<crate::durable::MediaJob>)> {
@@ -1609,7 +1615,7 @@ async fn reserve_media_execution(
         requests.len() < 4096 && !requests.contains_key(request_id),
         "request already admitted"
     );
-    let job = if temporary {
+    let job = if retention == MediaRetention::LiveOnly {
         // Normal admission, accounting and cancellation still apply. Only the
         // producer and its original reader can hold the live media.
         ensure!(
@@ -1688,6 +1694,11 @@ async fn prepare_media(
     let request_id = payload.request_id;
     let timeout = payload.operation.timeout();
     let job_cancellation = state.shutdown.child_token();
+    let retention = if payload.temporary {
+        MediaRetention::LiveOnly
+    } else {
+        MediaRetention::Recoverable
+    };
     match payload.operation {
         Operation::Video {
             model,
@@ -1706,7 +1717,7 @@ async fn prepare_media(
                 owner,
                 &job_cancellation,
                 timeout,
-                payload.temporary,
+                retention,
                 model,
                 prompt,
                 references,
@@ -1737,7 +1748,7 @@ async fn prepare_media(
                 owner,
                 &job_cancellation,
                 timeout,
-                payload.temporary,
+                retention,
                 model,
                 prompt,
                 references,
@@ -1763,7 +1774,7 @@ async fn prepare_video_media(
     owner: [u8; 16],
     job_cancellation: &CancellationToken,
     timeout: Duration,
-    temporary: bool,
+    retention: MediaRetention,
     model: String,
     prompt: String,
     references: Vec<crate::uploads::ImageReference>,
@@ -1796,7 +1807,7 @@ async fn prepare_video_media(
         request_id,
         owner,
         "video",
-        temporary,
+        retention,
         job_cancellation,
         timeout,
     )
@@ -1829,7 +1840,7 @@ async fn prepare_image_media(
     owner: [u8; 16],
     job_cancellation: &CancellationToken,
     timeout: Duration,
-    temporary: bool,
+    retention: MediaRetention,
     model: String,
     prompt: String,
     references: Vec<crate::uploads::ImageReference>,
@@ -1867,7 +1878,7 @@ async fn prepare_image_media(
         request_id,
         owner,
         "image",
-        temporary,
+        retention,
         job_cancellation,
         timeout,
     )
@@ -4126,7 +4137,7 @@ mod failure_tests {
                 &request,
                 [id; 16],
                 kind,
-                false,
+                MediaRetention::Recoverable,
                 &cancel,
                 Duration::from_secs(2040),
             )
@@ -4288,7 +4299,11 @@ mod failure_tests {
                     &format!("i{idx:031x}"),
                     [2; 16],
                     "image",
-                    idx == 0,
+                    if idx == 0 {
+                        MediaRetention::LiveOnly
+                    } else {
+                        MediaRetention::Recoverable
+                    },
                     &CancellationToken::new(),
                     Duration::from_secs(60),
                 )
@@ -4315,7 +4330,7 @@ mod failure_tests {
                     &format!("v{idx:031x}"),
                     [3; 16],
                     "video",
-                    false,
+                    MediaRetention::Recoverable,
                     &CancellationToken::new(),
                     Duration::from_secs(60),
                 )
@@ -4349,7 +4364,7 @@ mod failure_tests {
             &"e".repeat(32),
             [5; 16],
             "video",
-            false,
+            MediaRetention::Recoverable,
             &CancellationToken::new(),
             Duration::from_secs(60),
         )
