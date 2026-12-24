@@ -28,6 +28,13 @@ promoted `main` revision. Astrea AI's offline release authority signs the truste
 build record; the same repository's Tinfoil workflow provides independently
 verified Sigstore measurement evidence.
 
+For a release that enables Telegram, append a fifth `--browser-origin` to the
+matching example below. Staging accepts `https://tg-staging.ai.astrea.systems`
+and production accepts `https://tg.ai.astrea.systems`. Both require the four
+existing origins. The runtime and shim share the measured list. This option
+requires a new measured deployment and signed documents. Existing configurations
+do not gain access automatically.
+
 Use the pushed manifest digest, independently pinned publisher key, frozen gateway
 hostname, canonical backend origin, all four environment browser origins (both
 canonical `*.ai.astrea.systems` and legacy `*.axiom.stream` origins for zero-downtime

@@ -217,6 +217,33 @@ class DeploymentTests(unittest.TestCase):
             chutes_image_overflow=options["chutes_image_overflow"],
         )
 
+    def test_telegram_origin_is_additive_and_environment_bound(self):
+        for environment in ("staging", "production"):
+            with self.subTest(environment=environment), tempfile.TemporaryDirectory() as output:
+                spec = self.env_spec(environment)
+                args = self.args(output)
+                setattr(args, "astreaai_" + environment, True)
+                args.gateway_origin = spec["gateway_origin"]
+                args.backend_origin = spec["backend_origin"]
+                base = spec["browser_origins"]
+                telegram = "https://tg-staging.ai.astrea.systems"
+                other = "https://tg.ai.astrea.systems"
+                if environment == "production":
+                    telegram, other = other, telegram
+
+                args.browser_origin = base + [telegram]
+                config = prepare.prepare(args)
+                runtime = json.loads(config["containers"][0]["env"][0]["AXIOM_GATEWAY_CONFIG_JSON"])
+                self.assertEqual(runtime["browser_origins"], args.browser_origin)
+                self.assertEqual(config["shim"]["origins"], args.browser_origin)
+                self.assertEqual(publisher.expected_config(config)[0], config)
+                for invalid in (base + [other], base + [telegram, other],
+                                base + ["https://*.ai.astrea.systems"],
+                                base + [telegram + ".example"], base[1:] + [telegram]):
+                    args.browser_origin = invalid
+                    with self.assertRaises(ValueError):
+                        prepare.prepare(args)
+
     def test_astreaai_staging_configuration_and_rejection_boundaries(self):
         with tempfile.TemporaryDirectory() as output:
             args = self.args(output)
