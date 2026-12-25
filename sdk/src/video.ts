@@ -2,7 +2,7 @@ import { acquireMediaSession } from './media-session.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import type { GatewayClient } from './index.js';
 import type { ImageReference } from './image.js';
-import { GatewayDurableResultReadyError, GatewayMediaPreparationError } from './errors.js';
+import { GatewayDurableResultReadyError, GatewayMediaPreparationError, GatewaySessionError } from './errors.js';
 
 export type VideoAspectRatio = '1:1' | '16:9' | '9:16' | '4:3' | '3:4' | '3:2' | '2:3';
 export interface VideoQueueEstimate { position?: number; estimatedWaitSeconds?: number }
@@ -23,7 +23,10 @@ export interface VideoOptions {
   videoQueue?: boolean;
   requestId?: string;
   delivery?: DurableDelivery;
+  temporary?: boolean;
   onRecovery?: (attempt: number) => void;
+  /** Runs once, just before the generation request is sent. Throwing here keeps it from being sent. */
+  onDispatch?: () => void;
 }
 
 const RATIOS: ReadonlySet<string> = new Set(['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3']);
@@ -165,8 +168,9 @@ export async function requestVideo(
     throw error;
   });
   let release: (() => void) | undefined;
-  let started = false;
+  let dispatched = false, recovering = false;
   try {
+    if (options.temporary && (!videoSession.temporaryChat || wireDelivery)) throw new Error('Temporary chats require live media on a compatible connection.');
     if (wireDelivery && videoSession.durableJobs === false) {
       throw new Error('Gateway does not support durable job delivery');
     }
@@ -182,9 +186,9 @@ export async function requestVideo(
     const chunks: string[] = [];
     let length = 0;
     let previous: VideoProgress | undefined;
-    started = true;
     const value = await videoSession.rpc({
       op: 'video',
+      ...(options.temporary && { temporary: true }),
       model: options.model,
       prompt: options.prompt,
       references: bindings,
@@ -212,7 +216,8 @@ export async function requestVideo(
       ...(signal ? { signal } : {}),
       requestId,
       onResumeReset: () => { chunks.length = 0; length = 0; },
-      ...(options.onRecovery ? { onRecovery: options.onRecovery } : {}),
+      onRecovery: attempt => { recovering = true; options.onRecovery?.(attempt); },
+      onDispatch: () => { options.onDispatch?.(); dispatched = true; },
     }) as Record<string, unknown>;
     if (value?.durable_dropbox_ready === true) {
       throw new GatewayDurableResultReadyError(requestId);
@@ -226,13 +231,16 @@ export async function requestVideo(
       return { ...video, data };
     } finally { bytes.fill(0); }
   } catch (error) {
-    if (started && (!options.delivery || signal?.aborted === true)) {
+    if (dispatched && (!options.delivery || signal?.aborted === true)) {
       await videoSession.rpc({ op: 'cancel', target_request_id: requestId }, () => {}, { signal: AbortSignal.timeout(5000) }).catch(() => {});
     }
-    if (release && (!started || !options.delivery || signal?.aborted === true)) {
+    if (release && (!dispatched || !options.delivery || signal?.aborted === true)) {
       await videoSession.rpc({ op: 'upload_abort', target_request_id: requestId }, () => {}, { signal: AbortSignal.timeout(5000) }).catch(() => {});
     }
-    if (!started && wireDelivery && !signal?.aborted) throw new GatewayMediaPreparationError(error);
+    // A refusal of the first request comes before acceptance. While reattaching, the
+    // same refusal says nothing about the job that was already sent.
+    const refused = error instanceof GatewaySessionError && !recovering;
+    if (wireDelivery && !signal?.aborted && (!dispatched || refused)) throw new GatewayMediaPreparationError(error);
     throw error;
   } finally {
     release?.();

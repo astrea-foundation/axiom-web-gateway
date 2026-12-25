@@ -2,7 +2,7 @@ import { acquireMediaSession } from './media-session.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import type { GatewayClient } from './index.js';
 import { validateDurableDelivery, validQueueEstimate, type DurableDelivery, type VideoQueueEstimate } from './video.js';
-import { GatewayDurableResultReadyError, GatewayMediaPreparationError } from './errors.js';
+import { GatewayDurableResultReadyError, GatewayMediaPreparationError, GatewaySessionError } from './errors.js';
 
 export type ImageQuality = 'fast' | 'quality' | 'ultra';
 export interface ImageReference { id: string; bytes: Uint8Array; mimeType: 'image/png' | 'image/jpeg'; name?: string }
@@ -20,7 +20,10 @@ export interface ImageOptions {
   quality?: ImageQuality;
   requestId?: string;
   delivery?: DurableDelivery;
+  temporary?: boolean;
   onRecovery?: (attempt: number) => void;
+  /** Runs once, just before the generation request is sent. Throwing here keeps it from being sent. */
+  onDispatch?: () => void;
 }
 const hex = (value: Uint8Array) => Array.from(value,b=>b.toString(16).padStart(2,'0')).join('');
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -100,8 +103,9 @@ export async function requestImage(client: GatewayClient, options: ImageOptions,
     throw error;
   });
   let release: (() => void) | undefined;
-  let started = false;
+  let dispatched = false, recovering = false;
   try {
+    if (options.temporary && (!imageSession.temporaryChat || wireDelivery)) throw new Error('Temporary chats require live media on a compatible connection.');
     if (wireDelivery && imageSession.durableJobs === false) {
       throw new Error('Gateway does not support durable job delivery');
     }
@@ -112,8 +116,8 @@ export async function requestImage(client: GatewayClient, options: ImageOptions,
       bindings.push({ id:reference.id, upload_id:upload });
     }
     const chunks: string[] = []; let length = 0; let previous: ImageProgress | undefined;
-    started = true;
     const value = await imageSession.rpc({ op:'image', model:options.model, prompt:options.prompt, references:bindings,
+      ...(options.temporary && { temporary: true }),
       ...(options.disableChutesOverflow ? { disable_chutes_overflow: true } : {}),
       ...(options.dimensions ? { dimensions:options.dimensions } : {}), ...(options.aspectRatio ? { aspect_ratio:options.aspectRatio } : {}),
       ...(options.quality ? { quality: options.quality } : {}),
@@ -131,7 +135,8 @@ export async function requestImage(client: GatewayClient, options: ImageOptions,
       ...(signal ? { signal } : {}),
       requestId,
       onResumeReset: () => { chunks.length = 0; length = 0; },
-      ...(options.onRecovery ? { onRecovery: options.onRecovery } : {}),
+      onRecovery: attempt => { recovering = true; options.onRecovery?.(attempt); },
+      onDispatch: () => { options.onDispatch?.(); dispatched = true; },
     }) as Record<string, unknown>;
     if (value?.durable_dropbox_ready === true) {
       throw new GatewayDurableResultReadyError(requestId);
@@ -144,13 +149,16 @@ export async function requestImage(client: GatewayClient, options: ImageOptions,
       return { ...image, data };
     } finally { bytes.fill(0); }
   } catch(error) {
-    if (started && (!options.delivery || signal?.aborted === true)) {
+    if (dispatched && (!options.delivery || signal?.aborted === true)) {
       await imageSession.rpc({ op:'cancel', target_request_id:requestId },()=>{}, { signal:AbortSignal.timeout(5000) }).catch(()=>{});
     }
-    if (release && (!started || !options.delivery || signal?.aborted === true)) {
+    if (release && (!dispatched || !options.delivery || signal?.aborted === true)) {
       await imageSession.rpc({ op:'upload_abort', target_request_id:requestId },()=>{}, { signal:AbortSignal.timeout(5000) }).catch(()=>{});
     }
-    if (!started && wireDelivery && !signal?.aborted) throw new GatewayMediaPreparationError(error);
+    // A refusal of the first request comes before acceptance. While reattaching, the
+    // same refusal says nothing about the job that was already sent.
+    const refused = error instanceof GatewaySessionError && !recovering;
+    if (wireDelivery && !signal?.aborted && (!dispatched || refused)) throw new GatewayMediaPreparationError(error);
     throw error;
   } finally {
     release?.();

@@ -468,6 +468,35 @@ pub struct MediaJob {
 }
 
 impl MediaJob {
+    /// Owned only by the running producer and its original reader unless
+    /// explicitly registered for delivery or reconnection.
+    pub(crate) fn live(
+        job_id: &str,
+        kind: &'static str,
+        cancellation: CancellationToken,
+    ) -> Arc<Self> {
+        let progress_kind = if kind == "video" {
+            "video_progress"
+        } else {
+            "image_progress"
+        };
+        let (version, _) = watch::channel(0_u64);
+        Arc::new(Self {
+            job_id: job_id.to_owned(),
+            kind,
+            cancellation,
+            released: CancellationToken::new(),
+            stopped: AtomicBool::new(false),
+            received: AtomicBool::new(false),
+            state: StdMutex::new(MediaJobState::Running {
+                progress_kind,
+                latest_progress: None,
+                progress_seq: 0,
+            }),
+            version,
+        })
+    }
+
     /// The owner no longer wants the result.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
@@ -676,26 +705,7 @@ impl MediaJobRegistry {
                 anyhow::bail!("media job capacity reached");
             }
         }
-        let progress_kind = if kind == "video" {
-            "video_progress"
-        } else {
-            "image_progress"
-        };
-        let (version, _) = watch::channel(0_u64);
-        let job = Arc::new(MediaJob {
-            job_id: job_id.to_owned(),
-            kind,
-            cancellation,
-            released: CancellationToken::new(),
-            stopped: AtomicBool::new(false),
-            received: AtomicBool::new(false),
-            state: StdMutex::new(MediaJobState::Running {
-                progress_kind,
-                latest_progress: None,
-                progress_seq: 0,
-            }),
-            version,
-        });
+        let job = MediaJob::live(job_id, kind, cancellation);
         self.jobs.insert(key, Arc::clone(&job));
         Ok(job)
     }
