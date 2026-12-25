@@ -6,6 +6,7 @@ import {
   GatewayClient,
   GatewayDurableResultReadyError,
   GatewayMediaPreparationError,
+  GatewaySessionError,
   GatewayStreamInterruptedError,
   generateDurableDeliveryKey,
   openDurableImageArtifact,
@@ -368,7 +369,11 @@ test('durable image and video distinguish reference upload failure from an inter
       videoSession: async () => client,
       retain: () => () => {},
       upload: async () => { throw failure; },
-      rpc: async ({ op }: { op: string }) => { if (op !== 'upload_abort') throw failure; },
+      rpc: async ({ op }: { op: string }, _frame: unknown, options?: { onDispatch?: () => void }) => {
+        if (op === 'upload_abort') return;
+        options?.onDispatch?.();
+        throw failure;
+      },
     } as unknown as GatewayClient;
     await assert.rejects(request(client, options),
       error => error instanceof GatewayMediaPreparationError && error.cause === failure);
@@ -376,6 +381,76 @@ test('durable image and video distinguish reference upload failure from an inter
     await assert.rejects(request(client, options), error => error === failure);
   }
 });
+
+for (const kind of ['image', 'video'] as const) {
+  const request = kind === 'image' ? requestImage : requestVideo;
+  const jobId = '5a'.repeat(16);
+  const reply = (body: string) => new Response(body, { headers: { 'ehbp-response-nonce': 'a'.repeat(64) } });
+  const refusal = () => reply(JSON.stringify({ success: false, code: 'authorization_failed' }) + '\n');
+  const options = (events: string[], onDispatch = () => { events.push('dispatch'); }) => ({
+    model: 'm', prompt: 'sunset', requestId: jobId,
+    references: [{ id: 'ref', mimeType: 'image/png' as const, bytes: new Uint8Array(PNG_BYTES) }],
+    delivery: { jobToken: 'axj_' + 'C'.repeat(43), deliveryKeyBase64Url: generateDurableDeliveryKey() },
+    onDispatch,
+  });
+  /** Uploads succeed; `generate` answers the generation request and any resume. */
+  const fixture = (events: string[], generate: (op: string) => Response | Promise<Response>) => mediaFixture(async operation => {
+    const op = String(operation.op);
+    events.push(op);
+    if (op === kind || op === 'resume') return generate(op);
+    return reply(completeBody(String(operation.request_id), [], { upload_id: '1'.repeat(32) }));
+  });
+  const notStarted = (error: unknown) => error instanceof GatewayMediaPreparationError;
+
+  test(`${kind} reports dispatch once, after its uploads and before the request`, async () => {
+    const events: string[] = [];
+    const client = await fixture(events, op => op === kind
+      ? reply(frameLine(jobId, 0, kind + '_progress', { stage: 'generating', percent: 10 }))
+      : reply(completeBody(jobId, [], { durable_dropbox_ready: true, job_id: jobId })));
+    await assert.rejects(request(client, options(events)), GatewayDurableResultReadyError);
+    assert.equal(events[0], 'upload_begin');
+    assert.deepEqual(events.slice(-3), ['dispatch', kind, 'resume']);
+    assert.equal(events.filter(event => event === 'dispatch').length, 1);
+  });
+
+  test(`${kind} never started when its session ended before the request was sent`, async () => {
+    const events: string[] = [];
+    const client = await fixture(events, () => { throw new Error('Must not be sent'); });
+    client.upload = async () => { Object.assign(client, { expires: 0 }); return '1'.repeat(32); };
+    client.invalidateLifecycle = () => {};
+    await assert.rejects(request(client, options(events)),
+      error => notStarted(error) && ((error as Error).cause as GatewaySessionError).code === 'session_expired');
+    assert.deepEqual(events, []);
+  });
+
+  test(`${kind} never started when the gateway refuses its session, except while reattaching`, async () => {
+    const events: string[] = [];
+    const first = await fixture(events, refusal);
+    first.invalidateLifecycle = () => {};
+    await assert.rejects(request(first, options(events)), error => notStarted(error) && (error as Error).cause instanceof GatewaySessionError);
+    assert.ok(!events.includes('resume') && !events.includes('cancel'));
+
+    const later = await fixture([], op => op === kind
+      ? reply(frameLine(jobId, 0, kind + '_progress', { stage: 'generating', percent: 10 })) : refusal());
+    later.invalidateLifecycle = () => {};
+    await assert.rejects(request(later, options([])), error => error instanceof GatewaySessionError);
+  });
+
+  test(`${kind} keeps an unanswered request uncertain`, async () => {
+    const failure = new GatewayStreamInterruptedError({ reachedServer: false });
+    const client = await fixture([], () => { throw failure; });
+    await assert.rejects(request(client, options([])), error => error === failure);
+  });
+
+  test(`${kind} is not sent when the dispatch hook throws`, async () => {
+    const events: string[] = [];
+    const client = await fixture(events, () => { throw new Error('Must not be sent'); });
+    const stop = new Error('Account changed');
+    await assert.rejects(request(client, options(events, () => { throw stop; })), error => notStarted(error) && (error as Error).cause === stop);
+    assert.ok(!events.includes(kind));
+    assert.equal(events.at(-1), 'upload_abort');
+  });
+}
 
 test('unsupported durable delivery closes temporary sessions exactly once and leaves the original open', async () => {
   for (const request of [requestImage, requestVideo]) {
