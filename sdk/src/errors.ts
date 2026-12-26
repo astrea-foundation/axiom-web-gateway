@@ -15,7 +15,8 @@ export class GatewayStreamInterruptedError extends Error {
   }
 }
 
-/** A durable reservation exists, but no generation RPC was attempted.
+/** A durable reservation exists, but its generation never started: the request
+ * was not sent, or the gateway turned the session away before accepting it.
  * A reference upload can reach the gateway without ever dispatching inference.
  */
 export class GatewayMediaPreparationError extends Error {

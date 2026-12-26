@@ -339,7 +339,7 @@ export class GatewayClient {
     | BinaryChunk
     | { op: 'upload_begin'; reuse_image?: boolean; image_handle?: string; upload: { target_request_id: string; model: string; kind: 'image' | 'file'; name: string; mime_type: string; length: number; sha256: string } }
     | { op: 'upload_chunk'; upload_id: string; offset: number; data: string; final_chunk: boolean } | { op: 'upload_abort'; target_request_id: string },
-    onProvisional: (frame: Frame) => void = () => {}, options: { signal?: AbortSignal; requestId?: string; onRecovery?: (attempt: number) => void; onResumeReset?: () => void } = {}): Promise<unknown> {
+    onProvisional: (frame: Frame) => void = () => {}, options: { signal?: AbortSignal; requestId?: string; onRecovery?: (attempt: number) => void; onResumeReset?: () => void; onDispatch?: () => void } = {}): Promise<unknown> {
     const leave = this.lifecycle.enter();
     try {
       const temporary = 'temporary' in operation && operation.temporary === true;
@@ -390,7 +390,7 @@ export class GatewayClient {
               signal,
               requestId: attempt === 0 ? requestId : random(16),
               onResponse: () => { streamReachedServer = true; },
-              ...(attempt ? { responseRequestId: requestId } : {}),
+              ...(attempt ? { responseRequestId: requestId } : options.onDispatch ? { onDispatch: options.onDispatch } : {}),
             });
           if (!prefixMatched) throw new Error('Gateway replay omitted accepted frames');
           return result;
@@ -417,7 +417,7 @@ export class GatewayClient {
   }
 
   private async requestRpc(operation: Parameters<GatewayClient['rpc']>[0] | { op: 'heartbeat' | 'session_close' } | { op: 'resume'; target_request_id: string },
-    onProvisional: (frame: Frame) => void, options: { signal: AbortSignal; requestId?: string; responseRequestId?: string; onResponse?: () => void }): Promise<unknown> {
+    onProvisional: (frame: Frame) => void, options: { signal: AbortSignal; requestId?: string; responseRequestId?: string; onResponse?: () => void; onDispatch?: () => void }): Promise<unknown> {
     const started = Date.now();
     const { signal } = options;
     signal.throwIfAborted();
@@ -436,6 +436,7 @@ export class GatewayClient {
       const proof = await GatewayClient.authorize(this.key, this.publicKey, this.session, this.options.gatewayOrigin + '/v1/rpc', this.proof.encryption_key, payload);
       signal.throwIfAborted();
       const envelope = JSON.stringify({ protocol: PROTOCOL, session_id: this.session, proof, payload });
+      options.onDispatch?.();
       const response = await this.transport.request(this.options.gatewayOrigin + '/v1/rpc', {
         method: 'POST', body: operation.op === 'upload_binary' ? binaryEnvelope(envelope, operation.bytes) : envelope,
         credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal,

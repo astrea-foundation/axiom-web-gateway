@@ -406,10 +406,16 @@ caller cancellation signal. Starting a resume cannot extend or shorten the
 media budget. Session, delegation and evidence expiry still apply.
 
 For durable image and video requests the SDK reports a
-`GatewayMediaPreparationError` when session preparation or reference upload
-fails before the generation RPC. The caller can retire that unused reservation.
-An interruption after the RPC starts can leave a live job. Recover it using
-its original request identity and delivery key without dispatching it again.
+`GatewayMediaPreparationError` when the job never started: session preparation
+or a reference upload failed, the session expired before the generation RPC was
+sent, or the gateway answered that RPC by refusing the session. The caller can
+retire that unused reservation. An interruption after the RPC is sent can leave
+a live job, and so can a refusal while reattaching. Recover it using its original
+request identity and delivery key without dispatching it again.
+
+`onDispatch` runs once, after the uploads and just before the generation RPC is
+sent. A caller that keeps a record of unsent jobs clears it there. If the hook
+throws, the RPC is not sent.
 
 A connected reader receives the finished result as soon as it is sealed. The
 gateway stores the encrypted copy in the background. A reader that arrives
