@@ -1690,14 +1690,16 @@ async fn prepare_media(
     session: &Session,
     payload: RpcPayload,
     owner: [u8; 16],
+    stream_disconnect: &CancellationToken,
 ) -> Result<AdmittedMedia> {
     let request_id = payload.request_id;
     let timeout = payload.operation.timeout();
-    let job_cancellation = state.shutdown.child_token();
-    let retention = if payload.temporary {
-        MediaRetention::LiveOnly
+    // A disconnect stops live work. Stopping the work on a provider error
+    // must leave the reader connected to receive the authenticated failure.
+    let (retention, job_cancellation) = if payload.temporary {
+        (MediaRetention::LiveOnly, stream_disconnect.child_token())
     } else {
-        MediaRetention::Recoverable
+        (MediaRetention::Recoverable, state.shutdown.child_token())
     };
     match payload.operation {
         Operation::Video {
@@ -2456,9 +2458,9 @@ async fn media_rpc_response(
     let nonce = reply.nonce_hex.clone();
     let request_id = payload.request_id.clone();
     let owner = rand::random::<[u8; 16]>();
-    let temporary = payload.temporary;
+    let stream_disconnect = state.shutdown.child_token();
     let job_token = payload.operation.job_token();
-    let admitted = match prepare_media(state, session, payload, owner).await {
+    let admitted = match prepare_media(state, session, payload, owner, &stream_disconnect).await {
         Ok(v) => v,
         Err(error) => {
             let failure = request_failure(Some(&error), false);
@@ -2494,11 +2496,6 @@ async fn media_rpc_response(
     ));
 
     let (sender, receiver) = mpsc::channel(16);
-    let stream_disconnect = if temporary {
-        job.cancellation.clone()
-    } else {
-        state.shutdown.child_token()
-    };
     let stream_cancel = stream_disconnect.clone();
     tokio::spawn(async move {
         let _activity = stream_activity;
@@ -3820,6 +3817,80 @@ mod failure_tests {
     }
 
     #[tokio::test]
+    async fn temporary_media_delivers_limit_failure_to_the_connected_reader() {
+        let state = test_state(
+            Arc::new(Identity::generate()),
+            Arc::new(crate::recovery::ReplayPool::default()),
+        );
+        let session = tests::fixture_session(1, "account", now());
+        let disconnect = state.shutdown.child_token();
+        let request = serde_json::from_value(json!({
+            "request_id": "ab".repeat(16), "op": "image", "temporary": true,
+            "model": "fixture", "prompt": "A quiet lake", "image_queue": true,
+        }))
+        .unwrap();
+        let admitted = prepare_media(&state, &session, request, [1; 16], &disconnect)
+            .await
+            .unwrap();
+        let job = &admitted.job;
+        let (mut output, mut rx, material) = crate::durable::tests::test_output();
+        let mut reader = std::pin::pin!(crate::durable::stream_media_job(
+            job,
+            &mut output,
+            &disconnect,
+            true
+        ));
+        // Poll through acceptance so the reader is waiting when the queue refuses the job.
+        assert!(futures_util::poll!(reader.as_mut()).is_pending());
+        let accepted = rx.try_recv().unwrap().unwrap().to_vec();
+        let error = anyhow::Error::new(AccountLimitRejection {
+            code: "FREE_LIFETIME_IMAGE_LIMIT",
+        })
+        .context(RequestPhase::UpstreamExchange);
+        fail_media(&state, job, None, Some(&error), None).await;
+        assert!(job.cancellation.is_cancelled());
+        tokio::time::timeout(Duration::from_secs(1), reader)
+            .await
+            .unwrap()
+            .unwrap();
+        let terminal = rx.try_recv().unwrap().unwrap().to_vec();
+        let frames = crate::durable::tests::decrypt_frames(vec![accepted, terminal], &material);
+        assert_eq!(frames[0]["kind"], "accepted");
+        assert_eq!(frames[1]["kind"], "terminal");
+        assert_eq!(frames[1]["data"]["success"], false);
+        assert_eq!(
+            frames[1]["data"]["result"]["code"],
+            "FREE_LIFETIME_IMAGE_LIMIT"
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn reader_disconnect_cancels_only_temporary_media() {
+        for temporary in [true, false] {
+            let state = test_state(
+                Arc::new(Identity::generate()),
+                Arc::new(crate::recovery::ReplayPool::default()),
+            );
+            let session = tests::fixture_session(1, "account", now());
+            let disconnect = state.shutdown.child_token();
+            let request = serde_json::from_value(json!({
+                "request_id": "ab".repeat(16), "op": "image", "temporary": temporary,
+                "model": "fixture", "prompt": "A quiet lake",
+            }))
+            .unwrap();
+            let admitted = prepare_media(&state, &session, request, [1; 16], &disconnect)
+                .await
+                .unwrap();
+            assert!(!admitted.job.cancellation.is_cancelled());
+            disconnect.cancel();
+            assert_eq!(admitted.job.cancellation.is_cancelled(), temporary);
+            state.shutdown.cancel();
+            assert!(admitted.job.cancellation.is_cancelled());
+        }
+    }
+
+    #[tokio::test]
     async fn overflow_only_images_decline_only_before_dispatch() {
         let state = test_state(
             Arc::new(Identity::generate()),
@@ -3834,16 +3905,18 @@ mod failure_tests {
             }))
             .unwrap()
         };
+        let disconnect = state.shutdown.child_token();
         assert!(
-            prepare_media(&state, &session, request(1, true), [1; 16])
+            prepare_media(&state, &session, request(1, true), [1; 16], &disconnect)
                 .await
                 .is_err()
         );
         assert!(state.active.lock().await.is_empty());
         for (id, stopped) in [(2, false), (3, true)] {
-            let admitted = prepare_media(&state, &session, request(id, false), [id; 16])
-                .await
-                .unwrap();
+            let admitted =
+                prepare_media(&state, &session, request(id, false), [id; 16], &disconnect)
+                    .await
+                    .unwrap();
             let job = Arc::clone(&admitted.job);
             if stopped {
                 job.cancellation.cancel();
@@ -3860,7 +3933,7 @@ mod failure_tests {
             assert!(state.active.lock().await.is_empty());
             // The identity stays bound to its first outcome.
             assert!(
-                prepare_media(&state, &session, request(id, false), [id; 16])
+                prepare_media(&state, &session, request(id, false), [id; 16], &disconnect)
                     .await
                     .is_err()
             );
