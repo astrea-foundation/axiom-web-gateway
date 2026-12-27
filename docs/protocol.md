@@ -357,8 +357,10 @@ and `video` RPC, including titles and compaction. The client refuses temporary
 requests on older sessions. Uploads use single-request bindings without image
 reuse. Temporary inference has no reply replay buffer. Temporary media has
 only its producer and connected reader, with no registry entry or encrypted
-delivery. Disconnecting cancels the work. The SDK does not resume interrupted
-temporary streams. The gateway rejects a delivery spec with the temporary flag.
+delivery. Disconnecting cancels the work. If a job fails while the browser
+is connected, the gateway sends an authenticated failure terminal with the
+reason, including any media quota rejection. The SDK does not resume
+interrupted temporary streams. The gateway rejects a delivery spec with the temporary flag.
 Account admission, request identity checks, verification and metering apply
 as usual.
 

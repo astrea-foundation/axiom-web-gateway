@@ -64,6 +64,11 @@ def prepare(args):
             f"https://chat{suffix}.axiom.stream",
             f"https://auth{suffix}.axiom.stream",
         }
+        telegram = f"https://tg{suffix}.ai.astrea.systems"
+        if telegram in browsers:
+            if not allowed_browsers.issubset(browsers):
+                raise ValueError("Telegram requires all four existing browser origins")
+            allowed_browsers.add(telegram)
         if args.backend_origin == f"https://api{suffix}.axiom.stream":
             env_name = "staging" if staging else "production"
             raise ValueError(
