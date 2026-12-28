@@ -13,11 +13,11 @@ export class GatewayTransport {
     if (!encapsulated) throw new Error('Encrypted gateway request required');
     headers.delete('ehbp-encapsulated-key'); headers.set('axiom-encapsulated-key', encapsulated);
     const response = await fetch(new Request(request, { headers })).catch(error => {
-      if (error instanceof TypeError) throw new GatewayStreamInterruptedError({ cause: error, reachedServer: false });
+      if (error instanceof TypeError) throw new GatewayStreamInterruptedError({ cause: error, reachedServer: false, observation: 'before_response.fetch_error' });
       throw error;
     });
     if (response.status === 502 || response.status === 503 || response.status === 504) {
-      throw new GatewayStreamInterruptedError({ cause: new Error(`Gateway HTTP ${response.status}`), reachedServer: true });
+      throw new GatewayStreamInterruptedError({ cause: new Error(`Gateway HTTP ${response.status}`), reachedServer: true, observation: 'before_accept.http_error' });
     }
     if (response.status === 400) {
       throw new GatewayBadRequestError();

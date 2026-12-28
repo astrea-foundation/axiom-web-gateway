@@ -459,3 +459,12 @@ This opt-out makes no independent claim about other providers' weights.
 Overlapping SDK media operations on the same client share a verified replacement
 when its policy floor and remaining session lifetime permit. The last owner
 closes a temporary connection. Each proof waiter can cancel independently.
+
+### Browser interruption observations
+
+The SDK attaches a bounded observation to transport interruptions. It distinguishes
+a failed fetch, HTTP error, read failure, truncated frame and missing terminal
+frame. The phase records whether acceptance, a provisional delta or the terminal
+frame was seen. A failed fetch leaves server receipt unknown. Seeing a terminal
+frame without authenticated EOF still fails verification. The observation grants
+no permission to replay or regenerate, and aborted operations remain separate.

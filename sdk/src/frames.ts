@@ -31,6 +31,9 @@ export async function readFrames(
   let terminal: Terminal | FailureTerminal | undefined;
   let rejected: GatewaySessionError | GatewayRequestError | undefined;
   let generationObserved = false;
+  let phase: 'before_accept' | 'accepted' | 'after_delta' | 'after_terminal' = 'before_accept';
+  const interrupted = (reason: 'read_error' | 'truncated_frame' | 'early_eof', cause?: unknown) =>
+    new GatewayStreamInterruptedError({ cause, observation: `${phase}.${reason}` });
   try {
     for (;;) {
       const { done, value } = await reader.read().catch(error => {
@@ -38,7 +41,7 @@ export async function readFrames(
           error instanceof TypeError ||
           (error instanceof ProtocolError && error.message === 'truncated encrypted response chunk')
         ) {
-          throw new GatewayStreamInterruptedError({ cause: error });
+          throw interrupted(error instanceof ProtocolError ? 'truncated_frame' : 'read_error', error);
         }
         throw error;
       });
@@ -69,11 +72,14 @@ export async function readFrames(
           const data = frame.data as Terminal | FailureTerminal;
           if ((data?.success !== true && data?.success !== false) || data.transcript_sha256 !== hex(digest.digest())) throw new Error('Gateway completion failed');
           terminal = data;
+          phase = 'after_terminal';
         } else {
           digest.update(line);
           // Only known operational frames may precede a retry-safe rejection.
           // Unknown future frames conservatively withhold replay permission.
           if (!['accepted', 'upstream_proof'].includes(frame.kind)) generationObserved = true;
+          if (frame.kind === 'accepted' && phase === 'before_accept') phase = 'accepted';
+          if (['text_delta', 'reasoning_delta', 'tool_call_started', 'tool_call_delta'].includes(frame.kind)) phase = 'after_delta';
           onProvisional(frame);
         }
         start = end + 1;
@@ -81,9 +87,9 @@ export async function readFrames(
       pending = joined.slice(start);
       if (pending.length > MAX_FRAME) throw new Error('Gateway frame exceeds limit');
     }
-    if (pending.length) throw new GatewayStreamInterruptedError();
+    if (pending.length) throw interrupted('truncated_frame');
     if (rejected) throw rejected;
-    if (!terminal) throw new GatewayStreamInterruptedError();
+    if (!terminal) throw interrupted('early_eof');
     if (!terminal.success) {
       const result = terminal.result && typeof terminal.result === 'object'
         ? { ...terminal.result, ...(generationObserved ? { pre_generation: false } : {}) }
