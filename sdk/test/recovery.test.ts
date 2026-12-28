@@ -46,12 +46,23 @@ test('temporary requests require support and never resume interrupted streams', 
   assert.deepEqual(operations.map(op => [op.op, op.temporary]), [['infer', true], ['image', true], ['video', true]]);
 });
 
-test('a cut stream resumes the same request and never redispatches inference or duplicate deltas', async () => {
+test('only inference gets the longer streaming deadline, including temporary chat', async t => {
+  const client = await fixture(async () => response(complete()));
+  Object.assign(client, { temporaryChat: true });
+  const deadlines = t.mock.method(AbortSignal, 'timeout');
+  await client.rpc({ op: 'infer', temporary: true, request: { max_tokens: 131072 } }, undefined, { requestId: id });
+  await client.rpc({ op: 'models' }, undefined, { requestId: id });
+  assert.deepEqual(deadlines.mock.calls.map(call => call.arguments[0]), [910_000, 610_000]);
+});
+
+test('a cut stream resumes the same request and never redispatches inference or duplicate deltas', async t => {
   const operations: Record<string, unknown>[] = [], text: string[] = [];
   const client = await fixture(async operation => { operations.push(operation); return response(operations.length === 1 ? prefix : complete()); });
+  const deadlines = t.mock.method(AbortSignal, 'timeout');
   assert.deepEqual(await client.rpc({ op: 'infer', request: {} }, frame => text.push((frame.data as { text: string }).text), { requestId: id }), { verified: true });
   assert.deepEqual(text, ['original ', 'answer']);
   assert.deepEqual(operations.map(op => op.op), ['infer', 'resume']);
+  assert.deepEqual(deadlines.mock.calls.map(call => call.arguments[0]), [910_000]);
   assert.equal(operations[1]!.target_request_id, id);
   assert.notEqual(operations[1]!.request_id, id);
 });

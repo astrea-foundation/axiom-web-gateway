@@ -283,6 +283,9 @@ impl Operation {
     }
     fn timeout(&self) -> Duration {
         match self {
+            // Match the relay's streaming deadline. The same deadline applies
+            // to an active temporary request and to a replayable one.
+            Self::Infer { .. } => Duration::from_secs(900),
             Self::Video {
                 video_queue: true, ..
             } => Duration::from_secs(4500),
@@ -3284,9 +3287,13 @@ mod tests {
             .rpc_payload()
         };
         let mut infer = json!({"op":"infer","request":{"model":"test","messages":[{"role":"user","content":"Hello"}],"stream":true}});
-        assert!(parse(infer.clone()).unwrap().allows_reply_replay());
+        let saved = parse(infer.clone()).unwrap();
+        assert!(saved.allows_reply_replay());
+        assert_eq!(saved.operation.timeout(), Duration::from_secs(900));
         infer["temporary"] = json!(true);
-        assert!(!parse(infer).unwrap().allows_reply_replay());
+        let temporary = parse(infer).unwrap();
+        assert!(!temporary.allows_reply_replay());
+        assert_eq!(temporary.operation.timeout(), saved.operation.timeout());
         let mut image = json!({"op":"image","temporary":true,"model":"test","prompt":"test"});
         assert!(parse(image.clone()).is_ok());
         image["delivery"] = json!({"job_token":"test","delivery_key_b64":"test"});

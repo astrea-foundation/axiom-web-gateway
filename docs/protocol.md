@@ -378,8 +378,12 @@ four replies per session and sixteen buffers globally. A larger response proceed
 without caching; it cannot resume. Buffers expire sixty seconds after terminal
 completion and are reclaimed on subsequent RPCs/session release. A disconnected
 producer waits at most thirty seconds for a subscriber; after that it cancels.
-Ordinary execution (600 seconds), session expiry, proof and shutdown limits
-remain binding. Explicit Cancel bypasses the subscriber grace period.
+Inference has a 900-second execution deadline, matching the streaming relay.
+The SDK allows 910 seconds for the original call and all resumptions combined
+so the terminal can arrive. Temporary inference uses the same deadlines.
+Other ordinary operations retain their 600-second execution deadline. Session
+expiry, proof and shutdown limits remain binding. Explicit Cancel bypasses
+the subscriber grace period.
 
 A connected reader that accepts nothing for thirty seconds is detached once, but
 only while every frame of its reply is still buffered. The original stream then
