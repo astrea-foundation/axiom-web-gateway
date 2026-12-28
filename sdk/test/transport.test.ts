@@ -34,14 +34,14 @@ test('502/503/504 and fetch TypeError classify reachedServer accurately while HT
     globalThis.fetch = async () => { throw new TypeError('network down'); };
     await assert.rejects(
       transport.request('https://gateway.example/v1/rpc', { method: 'POST', body: '{}' }),
-      error => error instanceof GatewayStreamInterruptedError && error.reachedServer === false,
+      error => error instanceof GatewayStreamInterruptedError && error.reachedServer === false && error.observation === 'before_response.fetch_error',
     );
 
     for (const status of [502, 503, 504]) {
       globalThis.fetch = async () => new Response('upstream unavailable', { status });
       await assert.rejects(
         transport.request('https://gateway.example/v1/rpc', { method: 'POST', body: '{}' }),
-        error => error instanceof GatewayStreamInterruptedError && error.reachedServer === true,
+        error => error instanceof GatewayStreamInterruptedError && error.reachedServer === true && error.observation === 'before_accept.http_error',
       );
     }
 

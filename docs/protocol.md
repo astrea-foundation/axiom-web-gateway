@@ -378,8 +378,12 @@ four replies per session and sixteen buffers globally. A larger response proceed
 without caching; it cannot resume. Buffers expire sixty seconds after terminal
 completion and are reclaimed on subsequent RPCs/session release. A disconnected
 producer waits at most thirty seconds for a subscriber; after that it cancels.
-Ordinary execution (600 seconds), session expiry, proof and shutdown limits
-remain binding. Explicit Cancel bypasses the subscriber grace period.
+Inference has a 900-second execution deadline, matching the streaming relay.
+The SDK allows 910 seconds for the original call and all resumptions combined
+so the terminal can arrive. Temporary inference uses the same deadlines.
+Other ordinary operations retain their 600-second execution deadline. Session
+expiry, proof and shutdown limits remain binding. Explicit Cancel bypasses
+the subscriber grace period.
 
 A connected reader that accepts nothing for thirty seconds is detached once, but
 only while every frame of its reply is still buffered. The original stream then
@@ -455,3 +459,12 @@ This opt-out makes no independent claim about other providers' weights.
 Overlapping SDK media operations on the same client share a verified replacement
 when its policy floor and remaining session lifetime permit. The last owner
 closes a temporary connection. Each proof waiter can cancel independently.
+
+### Browser interruption observations
+
+The SDK attaches a bounded observation to transport interruptions. It distinguishes
+a failed fetch, HTTP error, read failure, truncated frame and missing terminal
+frame. The phase records whether acceptance, a provisional delta or the terminal
+frame was seen. A failed fetch leaves server receipt unknown. Seeing a terminal
+frame without authenticated EOF still fails verification. The observation grants
+no permission to replay or regenerate, and aborted operations remain separate.

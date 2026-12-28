@@ -91,3 +91,22 @@ test('real ehbp mid-chunk truncation triggers GatewayStreamInterruptedError whil
   const tamperedResp = await decrypt(tampered);
   await assert.rejects(readFrames(tamperedResp.body!, id, () => {}), error => !(error instanceof GatewayStreamInterruptedError));
 });
+
+test('observations identify the last authenticated phase without assuming who disconnected', async () => {
+  const accepted = line(0, 'accepted', {});
+  for (const [bytes, expected] of [
+    ['', 'before_accept.early_eof'],
+    [accepted, 'accepted.early_eof'],
+    [first, 'after_delta.early_eof'],
+    [first + terminal.slice(0, 12), 'after_delta.truncated_frame'],
+  ] as const) {
+    await assert.rejects(readFrames(stream(bytes), id, () => {}), error =>
+      error instanceof GatewayStreamInterruptedError && error.observation === expected);
+  }
+  const faulty = new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(new TextEncoder().encode(first + terminal)); },
+    pull(c) { c.error(new TypeError('private transport detail')); },
+  });
+  await assert.rejects(readFrames(faulty, id, () => {}), error =>
+    error instanceof GatewayStreamInterruptedError && error.observation === 'after_terminal.read_error');
+});

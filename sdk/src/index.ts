@@ -89,6 +89,9 @@ async function attest(options: GatewayOptions, signal?: AbortSignal, minimumSequ
 }
 
 const RPC_TIMEOUT_MS = 610_000;
+// One deadline across initial inference and any resumptions. Leave ten seconds
+// for delivery of the gateway's terminal after its 900-second execution limit.
+const INFERENCE_TIMEOUT_MS = 910_000;
 const IMAGE_QUEUE_TIMEOUT_MS = 2_050_000;
 const VIDEO_TIMEOUT_MS = 850_000;
 const VIDEO_QUEUE_TIMEOUT_MS = 4_510_000;
@@ -349,9 +352,10 @@ export class GatewayClient {
       const imageQueue = operation.op === 'image' && this.canWaitForImage();
       // Queue admission belongs to the first operation. Recovery shares its deadline only.
       const initial = imageQueue ? { ...operation, image_queue: true } : operation;
-      const timeout = operation.op === 'video'
-        ? (operation.video_queue ? VIDEO_QUEUE_TIMEOUT_MS : VIDEO_TIMEOUT_MS)
-        : (imageQueue ? IMAGE_QUEUE_TIMEOUT_MS : RPC_TIMEOUT_MS);
+      let timeout = RPC_TIMEOUT_MS;
+      if (operation.op === 'infer') timeout = INFERENCE_TIMEOUT_MS;
+      else if (operation.op === 'video') timeout = operation.video_queue ? VIDEO_QUEUE_TIMEOUT_MS : VIDEO_TIMEOUT_MS;
+      else if (imageQueue) timeout = IMAGE_QUEUE_TIMEOUT_MS;
       const signal = AbortSignal.any([AbortSignal.timeout(timeout), ...(options.signal ? [options.signal] : [])]);
       const isMedia = operation.op === 'video' || operation.op === 'image';
       const maxRecoveryAttempts = isMedia ? 3 : 2;

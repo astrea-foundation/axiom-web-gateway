@@ -1,16 +1,24 @@
 export type SessionErrorCode = 'session_capacity' | 'session_rejected' | 'session_expired' | 'session_closed';
 
+export type InterruptionObservation =
+  | "before_response.fetch_error" | "before_accept.http_error"
+  | `${"before_accept" | "accepted" | "after_delta" | "after_terminal"}.${"read_error" | "truncated_frame" | "early_eof"}`;
+
 export interface GatewayStreamInterruptedOptions extends ErrorOptions {
+  /** Used for replay compatibility. A fetch failure cannot rule out dispatch. */
   reachedServer?: boolean;
+  observation?: InterruptionObservation;
 }
 
 /** Only transport interruption permits reattaching to an existing execution.
  * Authentication, request binding, order and digest failures stay terminal. */
 export class GatewayStreamInterruptedError extends Error {
   readonly reachedServer: boolean;
+  readonly observation?: InterruptionObservation;
   constructor(options?: GatewayStreamInterruptedOptions) {
     super('Gateway stream was interrupted', options);
     this.name = 'GatewayStreamInterruptedError';
+    if (options?.observation) this.observation = options.observation;
     this.reachedServer = options?.reachedServer ?? true;
   }
 }
